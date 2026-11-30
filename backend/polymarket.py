@@ -245,8 +245,72 @@ def order_updates(order, outcome):
         "avg_fill_price": float(avg) if avg and float(avg) else None
     }
 
+def paper_orders_today(user_id, team_id):
+    start_of_day = datetime.now(timezone.utc).replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0
+    )
 
-def place_order(user_id, slug, outcome, quantity, limit_price, team_id=None, expires_in_minutes=60):
+    result = (
+        get_admin_client().table("polymarket_orders")
+        .select("id", count="exact")
+        .eq("user_id", user_id)
+        .eq("team_id", team_id)
+        .eq("mode", "paper")
+        .gt("quantity", 0)
+        .neq("status", "rejected")
+        .gte("created_at", start_of_day.isoformat())
+        .execute()
+    )
+
+    if result.count is None:
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to verify daily order count"
+        )
+
+    return result.count
+
+def enforce_paper_daily_cap(user_id, team_id, daily_cap):
+    if type(daily_cap) is not int or not 0 <= daily_cap <= 50:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid daily trade cap"
+        )
+
+    if daily_cap == 0:
+        raise HTTPException(
+            status_code=403,
+            detail="Daily trade cap is set to zero"
+        )
+
+    if paper_orders_today(user_id, team_id) >= daily_cap:
+        raise HTTPException(
+            status_code=403,
+            detail="Daily trade cap reached"
+        )
+
+def place_order(
+    user_id,
+    slug,
+    outcome,
+    quantity,
+    limit_price,
+    team_id=None,
+    expires_in_minutes=60,
+    *,
+    paper_only=False
+):
+    mode = get_mode()
+
+    if paper_only and mode != "paper":
+        raise HTTPException(
+            status_code=403,
+            detail="Only paper trading is permitted for this request"
+        )
+    
     if outcome not in ("yes", "no"):
         raise HTTPException(status_code=422, detail="Outcome must be yes or no")
 
@@ -268,16 +332,26 @@ def place_order(user_id, slug, outcome, quantity, limit_price, team_id=None, exp
         raise HTTPException(status_code=400, detail=f"The smallest order for this market is {min_qty}")
 
     if round(quantity * price, 6) > MAX_TRADE_DOLLARS:
-        raise HTTPException(status_code=400, detail=f"One order can't cost more than ${MAX_TRADE_DOLLARS}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"One order can't cost more than ${MAX_TRADE_DOLLARS}"
+        )
+
+    if mode == "paper":
+        if round(quantity * price, 6) > paper_available_cash(user_id):
+            raise HTTPException(
+                status_code=400,
+                detail="Insufficient available paper funds"
+            )
 
     # agents would otherwise keep adding to the same market every run
-    if has_stake(user_id, slug):
+    if has_stake(user_id, slug, mode = mode):
         raise HTTPException(
             status_code=400,
             detail="You already have a position or open order in this market. Close it before buying more."
         )
 
-    mode = get_mode()
+
     row = {
         "user_id": user_id,
         "team_id": team_id,
@@ -384,6 +458,25 @@ def paper_positions(user_id):
         spent += row["filled_quantity"] * row["avg_fill_price"]
     return positions, spent
 
+def paper_available_cash(user_id):
+    _, spent = paper_positions(user_id)
+
+    orders = (
+        get_admin_client().table("polymarket_orders")
+        .select("quantity, filled_quantity, limit_price")
+        .eq("user_id", user_id)
+        .eq("mode", "paper")
+        .in_("status", ["open", "partial"])
+        .execute()
+    ).data
+
+    reserved = sum(
+        max(0, order["quantity"] - (order["filled_quantity"] or 0))
+        * order["limit_price"]
+        for order in orders
+    )
+
+    return round(get_paper_cash() - spent - reserved, 6)
 
 def close_position(user_id, slug):
     if get_mode() == "live":
@@ -429,8 +522,8 @@ def live_positions(creds):
             return found
 
 
-def has_stake(user_id, slug):
-    mode = get_mode()
+def has_stake(user_id, slug, mode=None):
+    mode = mode if mode is not None else get_mode()
     open_orders = (
         get_admin_client().table("polymarket_orders")
         .select("id")
