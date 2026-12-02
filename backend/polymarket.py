@@ -116,8 +116,13 @@ def side_price(market, long):
             return float(side["price"])
 
 
-def list_markets(category=None, limit=20):
-    params = {"limit": limit, "active": "true", "closed": "false"}
+def list_markets(category=None, limit=20, offset=0):
+    params = {
+        "limit": limit,
+        "offset": offset,
+        "active": "true",
+        "closed": "false"
+    }
     if category:
         params["categories"] = category
 
@@ -133,10 +138,81 @@ def list_markets(category=None, limit=20):
             "category": market["category"],
             "yes_price": side_price(market, True),
             "no_price": side_price(market, False),
-            "end_date": market.get("endDate")
+            "end_date": market.get("endDate"),
+            "horizon": (market.get("assetPriceTerms") or {}).get("horizon"),
+            "window_start": (market.get("assetPriceTerms") or {}).get("windowStart"),
+            "window_end": (market.get("assetPriceTerms") or {}).get("windowEnd"),
+            "price_to_beat": (market.get("assetPriceTerms") or {}).get("priceToBeat"),
+            "index_symbol": (market.get("assetPriceTerms") or {}).get("indexSymbol")
         })
     return markets
 
+def list_crypto_duration_markets(duration):
+    if duration not in ("5m", "15m"):
+        raise ValueError("Unsupported market duration")
+
+    page_size = 500
+    max_pages = 4
+    pattern = f"-updown-{duration}-"
+
+    for page in range(max_pages):
+        markets = list_markets(
+            category="crypto",
+            limit=page_size,
+            offset=page * page_size
+        )
+
+        now = datetime.now(timezone.utc)
+        matches = []
+
+        for market in markets:
+            if market.get("category") != "crypto":
+                continue
+
+            if market.get("horizon") != duration:
+                continue
+
+            if pattern not in market.get("slug", "").lower():
+                continue
+
+            try:
+                start = datetime.fromisoformat(
+                    market["window_start"].replace("Z", "+00:00")
+                )
+                end = datetime.fromisoformat(
+                    market["window_end"].replace("Z", "+00:00")
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+
+            if not start <= now < end:
+                continue
+
+            matches.append(market)
+
+        if matches:
+            return matches
+
+    return []
+def get_asset_price_history(symbol, seconds=60):
+    if symbol not in ("btc", "eth", "sol", "xrp"):
+        raise ValueError("Unsupported cryptocurrency")
+
+    data = public_get(
+        "/v1/asset-prices/history",
+        {
+            "assets": f"crypto:{symbol}",
+            "from": int(time.time()) - seconds,
+            "to": 0,
+            "bucket": "ASSET_PRICE_BUCKET_5S"
+        }
+    )
+
+    return {
+        "symbol": symbol,
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "series": data.get("series", [])
+    }
 
 def fetch_book(slug):
     book = public_get(f"/v1/markets/{slug}/book")["marketData"]
