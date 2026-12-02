@@ -116,8 +116,13 @@ def side_price(market, long):
             return float(side["price"])
 
 
-def list_markets(category=None, limit=20):
-    params = {"limit": limit, "active": "true", "closed": "false"}
+def list_markets(category=None, limit=20, offset=0):
+    params = {
+        "limit": limit,
+        "offset": offset,
+        "active": "true",
+        "closed": "false"
+    }
     if category:
         params["categories"] = category
 
@@ -133,10 +138,106 @@ def list_markets(category=None, limit=20):
             "category": market["category"],
             "yes_price": side_price(market, True),
             "no_price": side_price(market, False),
-            "end_date": market.get("endDate")
+            "end_date": market.get("endDate"),
+            "horizon": (market.get("assetPriceTerms") or {}).get("horizon"),
+            "window_start": (market.get("assetPriceTerms") or {}).get("windowStart"),
+            "window_end": (market.get("assetPriceTerms") or {}).get("windowEnd"),
+            "price_to_beat": (market.get("assetPriceTerms") or {}).get("priceToBeat"),
+            "index_symbol": (market.get("assetPriceTerms") or {}).get("indexSymbol")
         })
     return markets
 
+def list_crypto_duration_markets(duration):
+    if duration not in ("5m", "15m"):
+        raise ValueError("Unsupported market duration")
+
+    page_size = 500
+    max_pages = 4
+    pattern = f"-updown-{duration}-"
+
+    for page in range(max_pages):
+        markets = list_markets(
+            category="crypto",
+            limit=page_size,
+            offset=page * page_size
+        )
+
+        now = datetime.now(timezone.utc)
+        matches = []
+
+        for market in markets:
+            if market.get("category") != "crypto":
+                continue
+
+            if market.get("horizon") != duration:
+                continue
+
+            if pattern not in market.get("slug", "").lower():
+                continue
+
+            try:
+                start = datetime.fromisoformat(
+                    market["window_start"].replace("Z", "+00:00")
+                )
+                end = datetime.fromisoformat(
+                    market["window_end"].replace("Z", "+00:00")
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+
+            if not start <= now < end:
+                continue
+
+            matches.append(market)
+
+        if matches:
+            return matches
+
+    return []
+def get_asset_price_history(symbol, seconds=60):
+    if symbol not in ("btc", "eth", "sol", "xrp"):
+        raise ValueError("Unsupported cryptocurrency")
+
+    data = public_get(
+        "/v1/asset-prices/history",
+        {
+            "assets": f"crypto:{symbol}",
+            "from": int(time.time()) - seconds,
+            "to": 0,
+            "bucket": "ASSET_PRICE_BUCKET_5S"
+        }
+    )
+    for series in data.get("series", []):
+        for candle in series.get("candles", []):
+            candle["timestamp_utc"] = datetime.fromtimestamp(
+                candle["timestamp"],
+                tz=timezone.utc
+            ).isoformat()
+    series = data.get("series", [])
+
+    if not series or not series[0].get("candles"):
+        raise HTTPException(
+            status_code=502,
+            detail="No asset price history available"
+        )
+
+    latest_timestamp = max(
+        candle["timestamp"]
+        for candle in series[0]["candles"]
+    )
+
+    data_age = time.time() - latest_timestamp
+
+    if not 0 <= data_age <= 20:
+        raise HTTPException(
+            status_code=502,
+            detail="Asset price data is stale or invalid"
+        )
+    return {
+        "symbol": symbol,
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "series": data.get("series", [])
+    }
 
 def fetch_book(slug):
     book = public_get(f"/v1/markets/{slug}/book")["marketData"]
@@ -199,6 +300,40 @@ def book_levels(book, outcome, buying):
 
 
 # takes levels while the price is still fine for the limit, returns (filled, average price)
+def get_paper_order_parameters(market_snapshot, final_stance):
+    if final_stance not in ("YES", "NO"):
+        return None
+
+    market = market_snapshot["market"]
+    book = market_snapshot["order_book"]
+
+    levels = book_levels(
+        book,
+        final_stance.lower(),
+        buying=True
+    )
+
+    if not levels:
+        return None
+
+    price, available_quantity = levels[0]
+
+    if not 0.01 <= price <= 0.99:
+        return None
+
+    # Use one simulated contract during initial testing
+    quantity = 1
+
+    minimum = market.get("minimum_quantity") or 1
+
+    if quantity < minimum or quantity > available_quantity:
+        return None
+
+    return {
+        "quantity": quantity,
+        "limit_price": price
+    }
+
 def walk_book(levels, quantity, limit, buying):
     filled = 0
     cost = 0

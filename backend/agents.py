@@ -114,28 +114,89 @@ def execute_paper_decision(
     }
 
 @router.post("/run")
+def validate_crypto_paper_order(
+    market_slug, team_duration, final_stance,
+    quantity, limit_price
+):
+    fresh_market = polymarket.get_market(market_slug)
+
+    if fresh_market.get("status") != "MARKET_STATUS_OPEN":
+        return "MARKET_CLOSED"
+
+    terms = fresh_market.get("assetPriceTerms") or {}
+
+    if (
+        fresh_market.get("category") != "crypto"
+        or terms.get("horizon") != team_duration
+    ):
+        return "MARKET_MISMATCH"
+
+    try:
+        window_end = datetime.fromisoformat(
+            terms["windowEnd"].replace("Z", "+00:00")
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return "INVALID_WINDOW"
+
+    if datetime.now(timezone.utc) >= window_end:
+        return "WINDOW_EXPIRED"
+
+    fresh_book = polymarket.get_book(market_slug)
+
+    levels = polymarket.book_levels(
+        fresh_book,
+        final_stance.lower(),
+        buying=True
+    )
+
+    if not levels:
+        return "NO_LIQUIDITY"
+
+    if levels[0][0] > limit_price:
+        return "PRICE_CHANGED"
+
+    filled, _ = polymarket.walk_book(
+        levels, quantity, limit_price, buying=True
+    )
+
+    if filled + 1e-9 < quantity:
+        return "INSUFFICIENT_LIQUIDITY"
+
+    if datetime.now(timezone.utc) >= window_end:
+        return "WINDOW_EXPIRED"
+
+    return None
+
 def run_team(
     details: RunTeamRequest,
     user_id=Depends(get_user_id)
 ):
     db = get_admin_client()
     if details.paper_execution:
-        if not details.market_slug:
+        if polymarket.get_mode() != "paper":
             raise HTTPException(
-                status_code=400,
-                detail="Paper execution requires a selected market"
+                status_code=403,
+                detail="Agent execution requires paper mode"
             )
 
         if (
-            details.paper_quantity is None
-            or details.paper_quantity <= 0
-            or details.paper_limit_price is None
-            or not 0.01 <= details.paper_limit_price <= 0.99
+            (details.paper_quantity is None)
+            != (details.paper_limit_price is None)
         ):
             raise HTTPException(
                 status_code=400,
-                detail="Invalid paper quantity or limit price"
+                detail="Provide both order parameters or neither"
             )
+
+        if details.paper_quantity is not None:
+            if (
+                details.paper_quantity <= 0
+                or not 0.01 <= details.paper_limit_price <= 0.99
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid paper quantity or limit price"
+                )
 
     # Find the team in the catalog
     catalog = (
@@ -152,6 +213,25 @@ def run_team(
         )
 
     team_name = catalog.data[0]["name"]
+
+    TEAM_CATEGORIES = {
+        "Climate Betting Team": "climate",
+        "Macro Betting Team": "macro",
+        "Crypto 5-Minute Team": "crypto",
+        "Crypto 15-Minute Team": "crypto",
+        "Politics Betting Team": "politics",
+        "Finance Betting Team": "finance",
+        "Culture Betting Team": "culture",
+        "Technology Betting Team": "technology"
+    }
+
+    TEAM_DURATIONS = {
+        "Crypto 5-Minute Team": "5m",
+        "Crypto 15-Minute Team": "15m"
+    }
+
+    team_category = TEAM_CATEGORIES.get(team_name)
+    team_duration = TEAM_DURATIONS.get(team_name)
 
     # Verify that the logged-in user owns the team
     owned = (
@@ -245,6 +325,50 @@ def run_team(
                 "error": "This tool is not permitted"
             })
 
+        # Restrict market searches to the team's category
+        if name == "search_markets" and team_category:
+            args = {
+                **args,
+                "category": team_category
+            }
+
+        # Validate individual markets against the team category
+        if name in ("get_market", "get_order_book") and team_category:
+            market = json.loads(polymarket_tools.run_tool(
+                run,
+                "get_market",
+                {"slug": args.get("slug")}
+            ))
+
+            if "error" in market:
+                return json.dumps(market)
+
+            if market.get("category") != team_category:
+                return json.dumps({
+                    "error": "Market does not belong to this team's category"
+                })
+            if team_duration:
+                if market.get("horizon") != team_duration:
+                    return json.dumps({
+                        "error": "Market duration does not match this team"
+                    })
+
+                try:
+                    start = datetime.fromisoformat(
+                        market["window_start"].replace("Z", "+00:00")
+                    )
+                    end = datetime.fromisoformat(
+                        market["window_end"].replace("Z", "+00:00")
+                    )
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    return json.dumps({
+                        "error": "Invalid prediction window"
+                    })
+
+                if not start <= datetime.now(timezone.utc) < end:
+                    return json.dumps({
+                        "error": "Prediction window is not active"
+                    })
         return polymarket_tools.run_tool(
             run, name, args
         )
@@ -259,6 +383,34 @@ def run_team(
         "Trading is disabled during this run."
     )
     market_snapshot = None
+
+        # Automatically select a market for categorized teams
+    if team_category and not details.market_slug:
+        if team_duration:
+            candidates = polymarket.list_crypto_duration_markets(
+                team_duration
+            )
+        else:
+            candidates = polymarket.list_markets(
+                category=team_category,
+                limit=50
+            )
+
+        candidates = [
+            market for market in candidates
+            if market.get("category") == team_category
+            and market.get("slug")
+            and market.get("yes_price") is not None
+            and market.get("no_price") is not None
+        ]
+
+        if not candidates:
+            raise HTTPException(
+                status_code=404,
+                detail="No suitable markets found for this team"
+            )
+
+        details.market_slug = candidates[0]["slug"]
 
     if details.market_slug:
         market = json.loads(execute_tool(
@@ -290,12 +442,28 @@ def run_team(
             "market": market,
             "order_book": order_book
         }
+        if team_duration:
+            symbol = market.get("asset_symbol")
+
+            if symbol not in ("btc", "eth", "sol", "xrp"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unsupported cryptocurrency"
+                )
+
+            market_snapshot["asset_price_history"] = (
+                polymarket.get_asset_price_history(symbol)
+            )
 
         context = (
             "Analyze only the selected market below. "
             "All four agents must use this same market data. "
             "Do not invent external evidence. "
-            "Trading is disabled.\n\n"
+            "Evaluate the opportunity as if a trade could be placed. "
+            "Recommend YES, NO, or NO_TRADE based on the evidence. "
+            "Do not recommend NO_TRADE merely because execution "
+            "is disabled. The backend controls order execution. "
+            "Agents must not directly submit orders.\n\n"
             f"{json.dumps(market_snapshot)}"
         )
 
@@ -303,12 +471,31 @@ def run_team(
         tools = []
     final_stance = None
 
-    current_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    current_time = datetime.now(timezone.utc).isoformat()
 
     context = (
-        f"Current date (UTC): {current_date}.\n"
-        "Use this date when evaluating market deadlines "
-        "and remaining time.\n\n"
+        f"Current UTC timestamp at analysis start: {current_time}.\n"
+        "Use this timestamp when evaluating market deadlines "
+        "and remaining time.\n"
+        "For Up or Down cryptocurrency markets, use window_end "
+        "as the prediction cutoff, not end_date.\n"
+        "Follow the official market description and settlement rules.\n"
+        "For Up or Down markets, evaluate the reference index "
+        "at the end of the prediction window, not whether it "
+        "crosses the target at any point during the window.\n"
+        "Contract prices represent market expectations, not "
+        "verified underlying cryptocurrency prices.\n"
+        "All order book bids and offers are quoted for YES.\n"
+        "Bids represent orders to buy YES contracts.\n"
+        "Offers represent orders to sell YES contracts.\n"
+        "Do not describe YES offers as NO offers.\n"
+        "Order book volume alone does not establish "
+        "underlying cryptocurrency price direction.\n"
+        "Evaluate YES and NO independently.\n"
+        "Do not treat missing evidence as evidence that an "
+        "event or price movement will not occur.\n"
+        "Do not assume the current underlying asset price "
+        "or recent price movements without verified data.\n\n"
         + context
     )
 
@@ -387,6 +574,24 @@ def run_team(
         )
 
     execution = None
+    
+    # Verify the prediction window has not expired
+    if team_duration and market_snapshot:
+        window_end = datetime.fromisoformat(
+            market_snapshot["market"]["window_end"].replace(
+                "Z", "+00:00"
+            )
+        )
+
+        if datetime.now(timezone.utc) >= window_end:
+            final_stance = "NO_TRADE"
+
+            log_activity(
+                db,
+                user_team_id,
+                "system",
+                "Prediction window expired during analysis"
+            )
 
     if details.paper_execution:
         latest_ownership = (
@@ -404,15 +609,131 @@ def run_team(
                 detail="Team ownership could not be verified"
             )
 
-        execution = execute_paper_decision(
-            user_id=user_id,
-            team_id=details.team_id,
-            ownership=latest_ownership.data[0],
-            market_slug=market_snapshot["market"]["slug"],
-            final_stance=final_stance,
-            quantity=details.paper_quantity,
-            limit_price=details.paper_limit_price
+        if market_snapshot is None:
+            raise HTTPException(
+                status_code=400,
+                detail="A verified market is required"
+            )
+
+        quantity = details.paper_quantity
+        limit_price = details.paper_limit_price
+
+        # Automatically determine simulated order parameters
+        if final_stance in ("YES", "NO") and quantity is None:
+            parameters = polymarket.get_paper_order_parameters(
+                market_snapshot,
+                final_stance
+            )
+
+            if parameters is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="No suitable paper order parameters"
+                )
+
+            quantity = parameters["quantity"]
+            limit_price = parameters["limit_price"]
+        # Revalidate the market before submitting a paper order
+        if team_duration and final_stance in ("YES", "NO"):
+            fresh_market = polymarket.get_market(
+                market_snapshot["market"]["slug"]
+            )
+
+            if fresh_market.get("status") != "MARKET_STATUS_OPEN":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Market is no longer open"
+                )
+
+            terms = fresh_market.get("assetPriceTerms") or {}
+
+            if (
+                fresh_market.get("category") != "crypto"
+                or terms.get("horizon") != team_duration
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Market category or duration mismatch"
+                )
+
+            try:
+                window_end = datetime.fromisoformat(
+                    terms["windowEnd"].replace("Z", "+00:00")
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Invalid prediction window"
+                )
+
+            if datetime.now(timezone.utc) >= window_end:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Prediction window has expired"
+                )
+
+            # Retrieve a fresh order book
+            fresh_book = polymarket.get_book(
+                market_snapshot["market"]["slug"]
+            )
+
+            levels = polymarket.book_levels(
+                fresh_book,
+                final_stance.lower(),
+                buying=True
+            )
+
+            if not levels:
+                raise HTTPException(
+                    status_code=409,
+                    detail="No available liquidity"
+                )
+
+            # Never increase the previously determined limit price
+        fresh_ownership = (
+            db.table("user_teams")
+            .select("id, team_name, is_enabled, daily_trade_cap")
+            .eq("id", user_team_id)
+            .eq("user_id", user_id)
+            .eq("owned", True)
+            .execute()
         )
+
+        if not fresh_ownership.data:
+            raise HTTPException(
+                status_code=403,
+                detail="Team ownership no longer exists"
+            )
+
+        ownership = fresh_ownership.data[0]
+        
+        skip_reason = None
+
+        if team_duration and final_stance in ("YES", "NO"):
+            skip_reason = validate_crypto_paper_order(
+                market_slug=market_snapshot["market"]["slug"],
+                team_duration=team_duration,
+                final_stance=final_stance,
+                quantity=quantity,
+                limit_price=limit_price
+            )
+
+        if skip_reason:
+            execution = {
+                "status": "skipped",
+                "mode": "paper",
+                "reason": skip_reason
+            }
+        else:
+            execution = execute_paper_decision(
+                user_id=user_id,
+                team_id=details.team_id,
+                ownership=ownership,
+                market_slug=details.market_slug,
+                final_stance=final_stance,
+                quantity=quantity,
+                limit_price=limit_price
+            )
     if execution is not None:
         if execution["status"] == "submitted":
             log_activity(
