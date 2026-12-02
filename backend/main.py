@@ -899,8 +899,6 @@ def get_activity_feed(
 
     return result
 
-
-
 @app.post("/checkout")
 def checkout(
     details: CheckoutRequest,
@@ -922,7 +920,7 @@ def checkout(
     site = request.headers.get("origin", "https://aigentflow.vercel.app")
 
     # the webhook reads user_id and team_id from metadata to grant the team, so keep these names
-    metadata = {"user_id": user.id, "team_id": details.team_id}
+    metadata = {"user_id": user.id, "team_name": details.team_id}
 
     session = stripe.checkout.Session.create(
         mode="payment",
@@ -947,6 +945,8 @@ def checkout(
 # getting the payment info from stripe
 @app.post("/webhook")
 async def stripe_webhook(request: Request):
+    print("WEBHOOK VERSION: team_name-fix-v2", flush=True)
+
     body = await request.body()
     sig = request.headers.get("stripe-signature")
     secret = os.getenv("STRIPE_WEBHOOK_SECRET")
@@ -981,10 +981,16 @@ async def stripe_webhook(request: Request):
 
             purchase = {
                 "user_id": user_id,
-                "team_id": team_id,
+                "team_name": team_id,
                 "stripe_session_id": session["id"]
             }
 
+            print(
+                "USER_TEAMS UPSERT:",
+                "columns=", list(owned_team.keys()),
+                "on_conflict=user_id,team_name",
+                flush=True,
+            )
             db.table("purchases").upsert(
                 purchase,
                 on_conflict="stripe_session_id"
@@ -993,12 +999,13 @@ async def stripe_webhook(request: Request):
             # give the user their team
             owned_team = {
                 "user_id": user_id,
-                "team_id": team_id
+                "team_name": team_id,
+                "owned": True,
             }
 
             db.table("user_teams").upsert(
                 owned_team,
-                on_conflict="user_id,team_id"
+                on_conflict="user_id,team_name"
             ).execute()
 
         except Exception as e:
@@ -1009,4 +1016,3 @@ async def stripe_webhook(request: Request):
             )
 
         return {"status": "received"}
-
