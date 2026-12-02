@@ -113,6 +113,59 @@ def execute_paper_decision(
     }
 
 @router.post("/run")
+def validate_crypto_paper_order(
+    market_slug, team_duration, final_stance,
+    quantity, limit_price
+):
+    fresh_market = polymarket.get_market(market_slug)
+
+    if fresh_market.get("status") != "MARKET_STATUS_OPEN":
+        return "MARKET_CLOSED"
+
+    terms = fresh_market.get("assetPriceTerms") or {}
+
+    if (
+        fresh_market.get("category") != "crypto"
+        or terms.get("horizon") != team_duration
+    ):
+        return "MARKET_MISMATCH"
+
+    try:
+        window_end = datetime.fromisoformat(
+            terms["windowEnd"].replace("Z", "+00:00")
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return "INVALID_WINDOW"
+
+    if datetime.now(timezone.utc) >= window_end:
+        return "WINDOW_EXPIRED"
+
+    fresh_book = polymarket.get_book(market_slug)
+
+    levels = polymarket.book_levels(
+        fresh_book,
+        final_stance.lower(),
+        buying=True
+    )
+
+    if not levels:
+        return "NO_LIQUIDITY"
+
+    if levels[0][0] > limit_price:
+        return "PRICE_CHANGED"
+
+    filled, _ = polymarket.walk_book(
+        levels, quantity, limit_price, buying=True
+    )
+
+    if filled + 1e-9 < quantity:
+        return "INSUFFICIENT_LIQUIDITY"
+
+    if datetime.now(timezone.utc) >= window_end:
+        return "WINDOW_EXPIRED"
+
+    return None
+
 def run_team(
     details: RunTeamRequest,
     user_id=Depends(get_user_id)
@@ -636,40 +689,50 @@ def run_team(
                 )
 
             # Never increase the previously determined limit price
-            if levels[0][0] > limit_price:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Market price changed during analysis"
-                )
+        fresh_ownership = (
+            db.table("user_teams")
+            .select("id, team_name, is_enabled, daily_trade_cap")
+            .eq("id", user_team_id)
+            .eq("user_id", user_id)
+            .eq("owned", True)
+            .execute()
+        )
 
-            filled, _ = polymarket.walk_book(
-                levels,
-                quantity,
-                limit_price,
-                buying=True
+        if not fresh_ownership.data:
+            raise HTTPException(
+                status_code=403,
+                detail="Team ownership no longer exists"
             )
 
-            if filled + 1e-9 < quantity:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Insufficient available liquidity"
-                )
+        ownership = fresh_ownership.data[0]
+        
+        skip_reason = None
 
-            if datetime.now(timezone.utc) >= window_end:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Prediction window has expired"
-                )
-                  
-        execution = execute_paper_decision(
-            user_id=user_id,
-            team_id=details.team_id,
-            ownership=latest_ownership.data[0],
-            market_slug=market_snapshot["market"]["slug"],
-            final_stance=final_stance,
-            quantity=quantity,
-            limit_price=limit_price
-        )
+        if team_duration and final_stance in ("YES", "NO"):
+            skip_reason = validate_crypto_paper_order(
+                market_slug=market_snapshot["market"]["slug"],
+                team_duration=team_duration,
+                final_stance=final_stance,
+                quantity=quantity,
+                limit_price=limit_price
+            )
+
+        if skip_reason:
+            execution = {
+                "status": "skipped",
+                "mode": "paper",
+                "reason": skip_reason
+            }
+        else:
+            execution = execute_paper_decision(
+                user_id=user_id,
+                team_id=details.team_id,
+                ownership=ownership,
+                market_slug=details.market_slug,
+                final_stance=final_stance,
+                quantity=quantity,
+                limit_price=limit_price
+            )
     if execution is not None:
         if execution["status"] == "submitted":
             log_activity(
