@@ -207,7 +207,32 @@ def get_asset_price_history(symbol, seconds=60):
             "bucket": "ASSET_PRICE_BUCKET_5S"
         }
     )
+    for series in data.get("series", []):
+        for candle in series.get("candles", []):
+            candle["timestamp_utc"] = datetime.fromtimestamp(
+                candle["timestamp"],
+                tz=timezone.utc
+            ).isoformat()
+    series = data.get("series", [])
 
+    if not series or not series[0].get("candles"):
+        raise HTTPException(
+            status_code=502,
+            detail="No asset price history available"
+        )
+
+    latest_timestamp = max(
+        candle["timestamp"]
+        for candle in series[0]["candles"]
+    )
+
+    data_age = time.time() - latest_timestamp
+
+    if not 0 <= data_age <= 20:
+        raise HTTPException(
+            status_code=502,
+            detail="Asset price data is stale or invalid"
+        )
     return {
         "symbol": symbol,
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
@@ -275,6 +300,40 @@ def book_levels(book, outcome, buying):
 
 
 # takes levels while the price is still fine for the limit, returns (filled, average price)
+def get_paper_order_parameters(market_snapshot, final_stance):
+    if final_stance not in ("YES", "NO"):
+        return None
+
+    market = market_snapshot["market"]
+    book = market_snapshot["order_book"]
+
+    levels = book_levels(
+        book,
+        final_stance.lower(),
+        buying=True
+    )
+
+    if not levels:
+        return None
+
+    price, available_quantity = levels[0]
+
+    if not 0.01 <= price <= 0.99:
+        return None
+
+    # Use one simulated contract during initial testing
+    quantity = 1
+
+    minimum = market.get("minimum_quantity") or 1
+
+    if quantity < minimum or quantity > available_quantity:
+        return None
+
+    return {
+        "quantity": quantity,
+        "limit_price": price
+    }
+
 def walk_book(levels, quantity, limit, buying):
     filled = 0
     cost = 0

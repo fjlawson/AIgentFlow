@@ -119,22 +119,30 @@ def run_team(
 ):
     db = get_admin_client()
     if details.paper_execution:
-        if not details.market_slug:
+        if polymarket.get_mode() != "paper":
             raise HTTPException(
-                status_code=400,
-                detail="Paper execution requires a selected market"
+                status_code=403,
+                detail="Agent execution requires paper mode"
             )
 
         if (
-            details.paper_quantity is None
-            or details.paper_quantity <= 0
-            or details.paper_limit_price is None
-            or not 0.01 <= details.paper_limit_price <= 0.99
+            (details.paper_quantity is None)
+            != (details.paper_limit_price is None)
         ):
             raise HTTPException(
                 status_code=400,
-                detail="Invalid paper quantity or limit price"
+                detail="Provide both order parameters or neither"
             )
+
+        if details.paper_quantity is not None:
+            if (
+                details.paper_quantity <= 0
+                or not 0.01 <= details.paper_limit_price <= 0.99
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid paper quantity or limit price"
+                )
 
     # Find the team in the catalog
     catalog = (
@@ -423,6 +431,12 @@ def run_team(
         "crosses the target at any point during the window.\n"
         "Contract prices represent market expectations, not "
         "verified underlying cryptocurrency prices.\n"
+        "All order book bids and offers are quoted for YES.\n"
+        "Bids represent orders to buy YES contracts.\n"
+        "Offers represent orders to sell YES contracts.\n"
+        "Do not describe YES offers as NO offers.\n"
+        "Order book volume alone does not establish "
+        "underlying cryptocurrency price direction.\n"
         "Evaluate YES and NO independently.\n"
         "Do not treat missing evidence as evidence that an "
         "event or price movement will not occur.\n"
@@ -506,6 +520,24 @@ def run_team(
         )
 
     execution = None
+    
+    # Verify the prediction window has not expired
+    if team_duration and market_snapshot:
+        window_end = datetime.fromisoformat(
+            market_snapshot["market"]["window_end"].replace(
+                "Z", "+00:00"
+            )
+        )
+
+        if datetime.now(timezone.utc) >= window_end:
+            final_stance = "NO_TRADE"
+
+            log_activity(
+                db,
+                user_team_id,
+                "system",
+                "Prediction window expired during analysis"
+            )
 
     if details.paper_execution:
         latest_ownership = (
@@ -523,14 +555,120 @@ def run_team(
                 detail="Team ownership could not be verified"
             )
 
+        if market_snapshot is None:
+            raise HTTPException(
+                status_code=400,
+                detail="A verified market is required"
+            )
+
+        quantity = details.paper_quantity
+        limit_price = details.paper_limit_price
+
+        # Automatically determine simulated order parameters
+        if final_stance in ("YES", "NO") and quantity is None:
+            parameters = polymarket.get_paper_order_parameters(
+                market_snapshot,
+                final_stance
+            )
+
+            if parameters is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="No suitable paper order parameters"
+                )
+
+            quantity = parameters["quantity"]
+            limit_price = parameters["limit_price"]
+        # Revalidate the market before submitting a paper order
+        if team_duration and final_stance in ("YES", "NO"):
+            fresh_market = polymarket.get_market(
+                market_snapshot["market"]["slug"]
+            )
+
+            if fresh_market.get("status") != "MARKET_STATUS_OPEN":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Market is no longer open"
+                )
+
+            terms = fresh_market.get("assetPriceTerms") or {}
+
+            if (
+                fresh_market.get("category") != "crypto"
+                or terms.get("horizon") != team_duration
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Market category or duration mismatch"
+                )
+
+            try:
+                window_end = datetime.fromisoformat(
+                    terms["windowEnd"].replace("Z", "+00:00")
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Invalid prediction window"
+                )
+
+            if datetime.now(timezone.utc) >= window_end:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Prediction window has expired"
+                )
+
+            # Retrieve a fresh order book
+            fresh_book = polymarket.get_book(
+                market_snapshot["market"]["slug"]
+            )
+
+            levels = polymarket.book_levels(
+                fresh_book,
+                final_stance.lower(),
+                buying=True
+            )
+
+            if not levels:
+                raise HTTPException(
+                    status_code=409,
+                    detail="No available liquidity"
+                )
+
+            # Never increase the previously determined limit price
+            if levels[0][0] > limit_price:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Market price changed during analysis"
+                )
+
+            filled, _ = polymarket.walk_book(
+                levels,
+                quantity,
+                limit_price,
+                buying=True
+            )
+
+            if filled + 1e-9 < quantity:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Insufficient available liquidity"
+                )
+
+            if datetime.now(timezone.utc) >= window_end:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Prediction window has expired"
+                )
+                  
         execution = execute_paper_decision(
             user_id=user_id,
             team_id=details.team_id,
             ownership=latest_ownership.data[0],
             market_slug=market_snapshot["market"]["slug"],
             final_stance=final_stance,
-            quantity=details.paper_quantity,
-            limit_price=details.paper_limit_price
+            quantity=quantity,
+            limit_price=limit_price
         )
     if execution is not None:
         if execution["status"] == "submitted":
