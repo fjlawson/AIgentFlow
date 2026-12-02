@@ -421,9 +421,11 @@ a:focus-visible, button:focus-visible, .input:focus-visible {
 
 /* feed viewed from dashboard */
 .page-dashboard .feed { list-style: none; margin: 0; padding: 0; display: grid; gap: .25rem; font-size: 1.25rem; }
-.page-dashboard .feed__item { display: grid; grid-template-columns: 3.5rem .75rem 1fr; gap: .75rem; align-items: start; }
-.page-dashboard .feed__dot { width: .75rem; height: .75rem; margin-top: .5rem; background: var(--dot, var(--text-muted-dark)); }
- 
+.page-dashboard .feed__item { display: flex; grid-template-columns: 3.5rem .75rem 1fr; gap: 0.50rem; align-items: center; }
+.page-dashboard .feed__dot { width: .75rem; height: .75rem; margin-right: 0.25rem; flex-shrink: 0;margin-top: 0.5rem; background: var(--dot, var(--text-muted-dark)); }
+.page-dashboard .feed__item time { white-space: nowrap; min-width: 5.5rem; flex-shrink: 0; } 
+
+
 /* feed viewed from live feed window */
 .feed-msg { display: flex; align-items: center; gap: .75rem; font-size: 1.25rem; }
 .feed-msg__time { color: var(--text-muted-dark); }
@@ -647,4 +649,31 @@ fieldset.form-group {
     align-items: center;
     justify-content: space-between;
     gap: 1.5rem;
+}
+
+/* Manual agent execution button */
+.page-dashboard .team-card__run{
+    display: block;
+    margin: 1rem auto;
+    min-width: 140px;
+    padding: 0.8rem 1.25rem;
+    border-radius: 8px;
+    font-size: 1.4rem;
+    background: var(--green-secondary);
+    color: white;
+}
+
+.page-dashboard .team-card__run:hover:not(:disabled){
+  background: var(--green-tertiary);
+}
+
+.page-dashboard .team-card__run:disabled{
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.page-dashboard .team-card__run-status{
+    text-align: center;
+    font-size: 1.1rem;
+    color: var(--text-muted-dark);
 }

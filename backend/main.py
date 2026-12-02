@@ -38,8 +38,10 @@ MOCK_TEAMS = {
 #allowed agent models, can change when verified what AI models we are using
 ALLOWED_AGENT_MODELS = {
     "openai/gpt-4o",
-    "anthropic/claude-sonnet-4",
-    "google/gemini-2.5-pro"
+    "openai/gpt-4o-mini",
+    "openai/gpt-4.1-mini",
+    "google/gemini-2.5-flash-lite",
+    "anthropic/claude-haiku-4.5"
 }
 
 class LoginRequest(BaseModel):

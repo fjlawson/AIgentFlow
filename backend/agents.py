@@ -2,6 +2,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from datetime import datetime, timezone
+from uuid import UUID
 
 from openrouter import ask_model, get_user_id, get_admin_client
 import polymarket_tools
@@ -448,3 +449,61 @@ def run_team(
         "execution": execution,
         "agents": results
     }
+
+
+@router.post("/run-owned/{user_team_id}")
+def run_owned_team(
+    user_team_id: UUID,
+    user_id=Depends(get_user_id)
+):
+    db = get_admin_client()
+
+    # Verify that the user owns this particular team
+    owned = (
+        db.table("user_teams")
+        .select("id, team_name, is_enabled, owned")
+        .eq("id", str(user_team_id))
+        .eq("user_id", user_id)
+        .eq("owned", True)
+        .execute()
+    )
+
+    if not owned.data:
+        raise HTTPException(
+            status_code=404,
+            detail="Purchased team not found"
+        )
+
+    team = owned.data[0]
+
+    # Don't permit runs for disabled teams
+    if not team["is_enabled"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Enable the team before running it"
+        )
+
+    # Resolve the purchased team's catalog definition
+    catalog = (
+        db.table("teams")
+        .select("id")
+        .eq("name", team["team_name"])
+        .execute()
+    )
+
+    if len(catalog.data or []) != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="Team catalog mapping is invalid"
+        )
+
+    # Run research only; no orders are placed
+    request = RunTeamRequest(
+        team_id=catalog.data[0]["id"],
+        paper_execution=False
+    )
+
+    return run_team(
+        details=request,
+        user_id=user_id
+    )
