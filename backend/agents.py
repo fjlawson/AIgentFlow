@@ -152,6 +152,25 @@ def run_team(
 
     team_name = catalog.data[0]["name"]
 
+    TEAM_CATEGORIES = {
+        "Climate Betting Team": "climate",
+        "Macro Betting Team": "macro",
+        "Crypto 5-Minute Team": "crypto",
+        "Crypto 15-Minute Team": "crypto",
+        "Politics Betting Team": "politics",
+        "Finance Betting Team": "finance",
+        "Culture Betting Team": "culture",
+        "Technology Betting Team": "technology"
+    }
+
+    TEAM_DURATIONS = {
+        "Crypto 5-Minute Team": "5m",
+        "Crypto 15-Minute Team": "15m"
+    }
+
+    team_category = TEAM_CATEGORIES.get(team_name)
+    team_duration = TEAM_DURATIONS.get(team_name)
+
     # Verify that the logged-in user owns the team
     owned = (
         db.table("user_teams")
@@ -244,6 +263,50 @@ def run_team(
                 "error": "This tool is not permitted"
             })
 
+        # Restrict market searches to the team's category
+        if name == "search_markets" and team_category:
+            args = {
+                **args,
+                "category": team_category
+            }
+
+        # Validate individual markets against the team category
+        if name in ("get_market", "get_order_book") and team_category:
+            market = json.loads(polymarket_tools.run_tool(
+                run,
+                "get_market",
+                {"slug": args.get("slug")}
+            ))
+
+            if "error" in market:
+                return json.dumps(market)
+
+            if market.get("category") != team_category:
+                return json.dumps({
+                    "error": "Market does not belong to this team's category"
+                })
+            if team_duration:
+                if market.get("horizon") != team_duration:
+                    return json.dumps({
+                        "error": "Market duration does not match this team"
+                    })
+
+                try:
+                    start = datetime.fromisoformat(
+                        market["window_start"].replace("Z", "+00:00")
+                    )
+                    end = datetime.fromisoformat(
+                        market["window_end"].replace("Z", "+00:00")
+                    )
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    return json.dumps({
+                        "error": "Invalid prediction window"
+                    })
+
+                if not start <= datetime.now(timezone.utc) < end:
+                    return json.dumps({
+                        "error": "Prediction window is not active"
+                    })
         return polymarket_tools.run_tool(
             run, name, args
         )
@@ -258,6 +321,34 @@ def run_team(
         "Trading is disabled during this run."
     )
     market_snapshot = None
+
+        # Automatically select a market for categorized teams
+    if team_category and not details.market_slug:
+        if team_duration:
+            candidates = polymarket.list_crypto_duration_markets(
+                team_duration
+            )
+        else:
+            candidates = polymarket.list_markets(
+                category=team_category,
+                limit=50
+            )
+
+        candidates = [
+            market for market in candidates
+            if market.get("category") == team_category
+            and market.get("slug")
+            and market.get("yes_price") is not None
+            and market.get("no_price") is not None
+        ]
+
+        if not candidates:
+            raise HTTPException(
+                status_code=404,
+                detail="No suitable markets found for this team"
+            )
+
+        details.market_slug = candidates[0]["slug"]
 
     if details.market_slug:
         market = json.loads(execute_tool(
@@ -289,12 +380,28 @@ def run_team(
             "market": market,
             "order_book": order_book
         }
+        if team_duration:
+            symbol = market.get("asset_symbol")
+
+            if symbol not in ("btc", "eth", "sol", "xrp"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unsupported cryptocurrency"
+                )
+
+            market_snapshot["asset_price_history"] = (
+                polymarket.get_asset_price_history(symbol)
+            )
 
         context = (
             "Analyze only the selected market below. "
             "All four agents must use this same market data. "
             "Do not invent external evidence. "
-            "Trading is disabled.\n\n"
+            "Evaluate the opportunity as if a trade could be placed. "
+            "Recommend YES, NO, or NO_TRADE based on the evidence. "
+            "Do not recommend NO_TRADE merely because execution "
+            "is disabled. The backend controls order execution. "
+            "Agents must not directly submit orders.\n\n"
             f"{json.dumps(market_snapshot)}"
         )
 
@@ -302,12 +409,25 @@ def run_team(
         tools = []
     final_stance = None
 
-    current_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    current_time = datetime.now(timezone.utc).isoformat()
 
     context = (
-        f"Current date (UTC): {current_date}.\n"
-        "Use this date when evaluating market deadlines "
-        "and remaining time.\n\n"
+        f"Current UTC timestamp at analysis start: {current_time}.\n"
+        "Use this timestamp when evaluating market deadlines "
+        "and remaining time.\n"
+        "For Up or Down cryptocurrency markets, use window_end "
+        "as the prediction cutoff, not end_date.\n"
+        "Follow the official market description and settlement rules.\n"
+        "For Up or Down markets, evaluate the reference index "
+        "at the end of the prediction window, not whether it "
+        "crosses the target at any point during the window.\n"
+        "Contract prices represent market expectations, not "
+        "verified underlying cryptocurrency prices.\n"
+        "Evaluate YES and NO independently.\n"
+        "Do not treat missing evidence as evidence that an "
+        "event or price movement will not occur.\n"
+        "Do not assume the current underlying asset price "
+        "or recent price movements without verified data.\n\n"
         + context
     )
 

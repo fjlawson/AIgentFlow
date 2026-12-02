@@ -66,13 +66,22 @@ def market_details(slug):
     return {
         "slug": market["slug"],
         "question": market["question"],
+        "description": market.get("description"),        
         "title": market.get("title"),
         "category": market["category"],
         "yes_price": polymarket.side_price(market, True),
         "no_price": polymarket.side_price(market, False),
         "end_date": market.get("endDate"),
         "minimum_quantity": market.get("minimumTradeQty"),
-        "tick_size": market.get("orderPriceMinTickSize")
+        "tick_size": market.get("orderPriceMinTickSize"),
+        "horizon": (market.get("assetPriceTerms") or {}).get("horizon"),
+        "window_start": (market.get("assetPriceTerms") or {}).get("windowStart"),
+        "window_end": (market.get("assetPriceTerms") or {}).get("windowEnd"),
+        "price_to_beat": (market.get("assetPriceTerms") or {}).get("priceToBeat"),
+        "index_symbol": (market.get("assetPriceTerms") or {}).get("indexSymbol"),
+        "asset_symbol": (
+            (market.get("assetPriceTerms") or {}).get("asset") or {}
+        ).get("symbol")
     }
 
 
