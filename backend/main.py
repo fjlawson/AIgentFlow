@@ -964,58 +964,31 @@ def checkout(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ):
-    # Demo purchases must use Stripe test mode
+    # Sandbox-only checkout for the capstone demonstration.
     if not (stripe.api_key or "").startswith("sk_test_"):
-        raise HTTPException(
-            status_code=503,
-            detail="Stripe test mode is not configured"
-        )
+        raise HTTPException(status_code=503, detail="Stripe test mode is not configured")
 
-    # Authenticate the buyer
-    auth_client = create_client(
-        SUPABASE_URL,
-        SUPABASE_PUBLISHABLE_KEY
-    )
-
+    auth_client = create_client(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY)
     try:
-        user = auth_client.auth.get_user(
-            credentials.credentials
-        ).user
+        user = auth_client.auth.get_user(credentials.credentials).user
     except AuthApiError:
-        raise HTTPException(
-            status_code=401,
-            detail="Please log in again"
-        )
-
+        raise HTTPException(status_code=401, detail="Please log in again")
     if not user:
-        raise HTTPException(
-            status_code=401,
-            detail="Please log in again"
-        )
+        raise HTTPException(status_code=401, detail="Please log in again")
 
-    db = create_client(
-        SUPABASE_URL,
-        SUPABASE_SECRET_KEY
-    )
-
-    # Find the actual catalog team
+    db = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
     team_result = (
         db.table("teams")
         .select("id, name, is_active")
         .eq("id", details.team_id)
         .eq("is_active", True)
+        .limit(1)
         .execute()
     )
-
     if not team_result.data:
-        raise HTTPException(
-            status_code=404,
-            detail="Team is unavailable"
-        )
-
+        raise HTTPException(status_code=404, detail="Team is unavailable")
     team = team_result.data[0]
 
-    # Prevent purchasing an already owned team
     existing = (
         db.table("user_teams")
         .select("id")
@@ -1025,169 +998,74 @@ def checkout(
         .limit(1)
         .execute()
     )
-
     if existing.data:
-        raise HTTPException(
-            status_code=409,
-            detail="You already own this team"
-        )
+        raise HTTPException(status_code=409, detail="You already own this team")
 
-    # Use a configured frontend URL, not an arbitrary
-    # request Origin, for Stripe's return destination
     site = os.getenv("MARKETPLACE_BASE_URL")
-
     if not site or not (
-        site.startswith("https://")
-        or site.startswith("http://localhost:")
+        site.startswith("https://") or site.startswith("http://localhost:")
     ):
-        raise HTTPException(
-            status_code=503,
-            detail="Marketplace return URL is not configured"
-        )
+        raise HTTPException(status_code=503, detail="Marketplace return URL is not configured")
 
     metadata = {
         "user_id": str(user.id),
         "team_id": str(team["id"]),
         "team_name": team["name"]
-    # the webhook reads user_id and team_id from metadata to grant the team, so keep these names
-    metadata = {
-    "user_id": user.id,
-    "team_id": details.team_id,
-    "team_name": team["name"]
     }
-
     session = stripe.checkout.Session.create(
         mode="payment",
         line_items=[{
             "price_data": {
                 "currency": "usd",
-                "product_data": {
-                    "name": team["name"]
-                },
-                "unit_amount": DEMO_TEAM_PRICE_CENTS
+                "product_data": {"name": team["name"]},
+                "unit_amount": DEMO_TEAM_PRICE_CENTS,
             },
-            "quantity": 1
+            "quantity": 1,
         }],
         metadata=metadata,
-        payment_intent_data={
-            "metadata": metadata
-        },
-        success_url=(
-            f"{site.rstrip('/')}/marketplace.html"
-            "?checkout=success"
-        ),
-        cancel_url=(
-            f"{site.rstrip('/')}/marketplace.html"
-            "?checkout=canceled"
-        )
-        # also copy it onto the payment so it shows up on the Payments page in the Stripe dashboard
-    **(
-        {"payment_intent_data": {"metadata": metadata}}
-        if team["price"] > 0 else {}
-    ),
-        success_url=f"{site}/marketplace.html?checkout=success",
-        cancel_url=f"{site}/marketplace.html?checkout=canceled"
+        payment_intent_data={"metadata": metadata},
+        success_url=f"{site.rstrip('/')}/marketplace.html?checkout=success",
+        cancel_url=f"{site.rstrip('/')}/marketplace.html?checkout=canceled",
     )
-
     return {"url": session.url}
 
 
-# getting the payment info from stripe
 @app.post("/webhook")
 async def stripe_webhook(request: Request):
-
     body = await request.body()
     signature = request.headers.get("stripe-signature")
     webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET")
-
     if not webhook_secret or not signature:
-        raise HTTPException(
-            status_code=400,
-            detail="Webhook configuration missing"
-        )
+        raise HTTPException(status_code=400, detail="Webhook configuration missing")
 
     try:
-        event = stripe.Webhook.construct_event(
-            body,
-            signature,
-            webhook_secret
-        )
+        event = stripe.Webhook.construct_event(body, signature, webhook_secret)
     except (ValueError, stripe.error.SignatureVerificationError):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid webhook signature or payload"
-        )
+        raise HTTPException(status_code=400, detail="Invalid webhook signature or payload")
 
-    # Only process test-mode payment events
     if event.get("livemode", True):
-        raise HTTPException(
-            status_code=403,
-            detail="Live payments are disabled for this demo"
-        )
-
+        raise HTTPException(status_code=403, detail="Live payments are disabled for this demo")
     if event["type"] not in (
         "checkout.session.completed",
-        "checkout.session.async_payment_succeeded"
+        "checkout.session.async_payment_succeeded",
     ):
         return {"status": "ignored"}
 
     session = event["data"]["object"]
-
-    # Only grant ownership after payment is confirmed
     if session.get("payment_status") != "paid":
         return {"status": "pending"}
-        payment_status = session.get("payment_status")
-
-        if payment_status != "paid" and not (
-            payment_status == "no_payment_required"
-            and session.get("amount_total") == 0
-            and session.get("mode") == "payment"
-            and session.get("status") == "complete"
-        ):
-            return {"status": "pending"}
-
-        info = session.get("metadata") or {}
-        user_id = info.get("user_id")
-        team_id = info.get("team_id") or info.get("team_name")
-        team = MOCK_TEAMS.get(team_id)
-
-        if not user_id or not team:
-            raise HTTPException(
-                status_code=400,
-                detail="Missing user or team"
-            )
-
-        team_name = team["name"]
-      
-        # save the purchase to supabase
-        try:
-            db = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
 
     metadata = session.get("metadata") or {}
-
     user_id = metadata.get("user_id")
     team_id = metadata.get("team_id")
     team_name = metadata.get("team_name")
     session_id = session.get("id")
-
     if not all((user_id, team_id, team_name, session_id)):
-        raise HTTPException(
-            status_code=400,
-            detail="Missing checkout metadata"
-        )
-
+        raise HTTPException(status_code=400, detail="Missing checkout metadata")
     if session.get("amount_total") != DEMO_TEAM_PRICE_CENTS:
-        raise HTTPException(
-            status_code=400,
-            detail="Unexpected payment amount"
-        )
+        raise HTTPException(status_code=400, detail="Unexpected payment amount")
 
-    db = create_client(
-        SUPABASE_URL,
-        SUPABASE_SECRET_KEY
-    )
-
-    # Validate the purchased catalog team
+    db = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
     team_result = (
         db.table("teams")
         .select("id, name")
@@ -1196,56 +1074,20 @@ async def stripe_webhook(request: Request):
         .limit(1)
         .execute()
     )
-
     if not team_result.data:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid purchased team"
-        )
+        raise HTTPException(status_code=400, detail="Invalid purchased team")
 
     try:
-        # Save the purchase, keyed by Stripe session ID
         db.table("purchases").upsert(
-            {
-                "user_id": user_id,
-                "team_id": team_id,
-                "stripe_session_id": session_id
-            },
+            {"user_id": user_id, "team_id": team_id, "stripe_session_id": session_id},
             on_conflict="stripe_session_id"
         ).execute()
-
-        # Grant ownership of the purchased team
         db.table("user_teams").upsert(
-            {
-                "user_id": user_id,
-                "team_name": team_name,
-                "owned": True
-            },
+            {"user_id": user_id, "team_name": team_name, "owned": True},
             on_conflict="user_id,team_name"
         ).execute()
-                "team_name": team_name,
-                "stripe_session_id": session["id"]
-            }
-
-
-            db.table("purchases").upsert(
-                purchase,
-                on_conflict="stripe_session_id"
-            ).execute()
-
-            # give the user their team
-            owned_team = {
-                "user_id": user_id,
-                "team_name": team_name,
-                "owned": True,
-            }
-
     except Exception:
-        # Keep the event retryable; do not log secrets
         print("Failed to persist demo purchase", flush=True)
-        raise HTTPException(
-            status_code=500,
-            detail="Could not save purchase"
-        )
+        raise HTTPException(status_code=500, detail="Could not save purchase")
 
     return {"status": "received"}
