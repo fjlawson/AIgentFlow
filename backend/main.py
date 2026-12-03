@@ -52,6 +52,22 @@ SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY")
 
 # Fixed demonstration price: $10.00
 DEMO_TEAM_PRICE_CENTS = 1000
+# stand-ins until the marketplace has real teams. prices are in cents, and they live
+# here instead of the page so a user can't edit the price in their browser
+MOCK_TEAMS = {
+    "polymarket-betting": {
+        "name": "Polymarket Betting Team",
+        "price": 0
+    },
+    "crypto-5m": {
+        "name": "Crypto 5-Minute Team",
+        "price": 999
+    },
+    "crypto-15m": {
+        "name": "Crypto 15-Minute Team",
+        "price": 999
+    }
+}
 
 #allowed agent models, can change when verified what AI models we are using
 ALLOWED_AGENT_MODELS = {
@@ -1033,6 +1049,11 @@ def checkout(
         "user_id": str(user.id),
         "team_id": str(team["id"]),
         "team_name": team["name"]
+    # the webhook reads user_id and team_id from metadata to grant the team, so keep these names
+    metadata = {
+    "user_id": user.id,
+    "team_id": details.team_id,
+    "team_name": team["name"]
     }
 
     session = stripe.checkout.Session.create(
@@ -1059,6 +1080,13 @@ def checkout(
             f"{site.rstrip('/')}/marketplace.html"
             "?checkout=canceled"
         )
+        # also copy it onto the payment so it shows up on the Payments page in the Stripe dashboard
+    **(
+        {"payment_intent_data": {"metadata": metadata}}
+        if team["price"] > 0 else {}
+    ),
+        success_url=f"{site}/marketplace.html?checkout=success",
+        cancel_url=f"{site}/marketplace.html?checkout=canceled"
     )
 
     return {"url": session.url}
@@ -1108,6 +1136,32 @@ async def stripe_webhook(request: Request):
     # Only grant ownership after payment is confirmed
     if session.get("payment_status") != "paid":
         return {"status": "pending"}
+        payment_status = session.get("payment_status")
+
+        if payment_status != "paid" and not (
+            payment_status == "no_payment_required"
+            and session.get("amount_total") == 0
+            and session.get("mode") == "payment"
+            and session.get("status") == "complete"
+        ):
+            return {"status": "pending"}
+
+        info = session.get("metadata") or {}
+        user_id = info.get("user_id")
+        team_id = info.get("team_id") or info.get("team_name")
+        team = MOCK_TEAMS.get(team_id)
+
+        if not user_id or not team:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing user or team"
+            )
+
+        team_name = team["name"]
+      
+        # save the purchase to supabase
+        try:
+            db = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
 
     metadata = session.get("metadata") or {}
 
@@ -1169,6 +1223,22 @@ async def stripe_webhook(request: Request):
             },
             on_conflict="user_id,team_name"
         ).execute()
+                "team_name": team_name,
+                "stripe_session_id": session["id"]
+            }
+
+
+            db.table("purchases").upsert(
+                purchase,
+                on_conflict="stripe_session_id"
+            ).execute()
+
+            # give the user their team
+            owned_team = {
+                "user_id": user_id,
+                "team_name": team_name,
+                "owned": True,
+            }
 
     except Exception:
         # Keep the event retryable; do not log secrets
