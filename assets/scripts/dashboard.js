@@ -537,51 +537,74 @@ function CreateOwnedTeamCard(Team){
 
 //function to load portolio history
 async function LoadPortfolioHistory() {
-    
-    //show the loading state
     PortfolioValue.textContent = "Loading...";
 
     try {
-        const History = await apiRequest("/portfolio/history?mode=paper");
-        console.log("Portfolio history: ", History);
+        // Get current portfolio values
+        const Portfolio = await apiRequest(
+            "/polymarket/portfolio"
+        );
 
-        //no historical data yet
-        if (History.length === 0){
-            PortfolioValue.textContent = "- No Data";
-            ChartWrap.hidden = false;
+        // Get historical portfolio snapshots
+        const History = await apiRequest(
+            "/polymarket/portfolio/history?days=30"
+        );
+
+        console.log("Current Portfolio:", Portfolio);
+        console.log("Portfolio History:", History);
+
+        // Identify the trading mode
+        const ModeLabel = document.querySelector(
+            ".portfolio-card__mode"
+        );
+
+        if (ModeLabel) {
+            ModeLabel.textContent =
+                Portfolio.mode === "live"
+                    ? "Live Trading"
+                    : "Paper Trading";
+        }
+
+        // Display current portfolio value
+        const Total = Number(Portfolio.total);
+
+        if (!Number.isFinite(Total)) {
+            throw new Error("Invalid portfolio total.");
+        }
+
+        PortfolioValue.textContent =
+            Total.toLocaleString("en-US", {
+                style: "currency",
+                currency: "USD"
+            });
+
+        // Display history or the empty state
+        ChartWrap.hidden = false;
+
+        if (!Array.isArray(History) ||
+            History.length === 0) {
+
             PortfolioChart.hidden = true;
             ChartEmpty.hidden = false;
 
-            ChartEmpty.textContent = "No paper portfolio history yet.";
+            ChartEmpty.textContent =
+                "No portfolio history recorded yet.";
 
             return;
         }
 
-        //most recent snapshot
-        const Latest = History[History.length - 1];
-
-        //convert supabase numeric values to JS numbers
-        const Total = Number(Latest.total);
-
-        if (!Number.isFinite(Total)){
-            throw new Error("Invalid portfolio value.");
-        }
-
-        //Display the curent porfolio value
-        PortfolioValue.textContent = Total.toLocaleString("en-US", {
-            style: "currency",
-            currency: "USD"
-        });
-
-        //make the chart visible
-        ChartWrap.hidden = false;
+        // Show historical graph
         ChartEmpty.hidden = true;
         PortfolioChart.hidden = false;
+
         DrawPortfolioChart(History);
 
-    }catch (error){
-        console.error("Unable to retrieve portfolio history: ", error);
+    } catch (error) {
 
+        console.error(
+            "Unable to load portfolio:",
+            error
+        );
 
         PortfolioValue.textContent = "—";
 
@@ -589,7 +612,8 @@ async function LoadPortfolioHistory() {
         PortfolioChart.hidden = true;
         ChartEmpty.hidden = false;
 
-        ChartEmpty.textContent = "Unable to load portfolio history.";
+        ChartEmpty.textContent =
+            "Unable to load portfolio information.";
     }
 }
 

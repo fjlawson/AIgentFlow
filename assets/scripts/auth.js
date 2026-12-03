@@ -1,4 +1,11 @@
-const API_URL = "/api"; 
+
+//Reece needed this, commenting it out for commit
+//const API_URL =
+//    window.location.hostname === "localhost" ||
+//    window.location.hostname === "127.0.0.1"
+//        ? "http://localhost:8000/api"
+//        : "/api";
+const API_URL = "/api";
 const LOGIN_PAGE = "index.html";             
 const HOME_PAGE = "dashboard.html";        
 

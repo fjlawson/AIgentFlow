@@ -3,6 +3,8 @@ import os
 import httpx
 import stripe
 
+#from fastapi.middleware.cors import CORSMiddleware #delete after test (reece)
+
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
@@ -19,21 +21,37 @@ from zoneinfo import ZoneInfo
 from agents import router as agents_router #from agents.py
 
 app = FastAPI(title="AIgentFlow API")
+
+
+# Authentication dependency
+security = HTTPBearer()
+
+# Allow the local frontend to communicate with FastAPI
+#app.add_middleware(
+#    CORSMiddleware,
+#    allow_origins=[
+#        "http://localhost:5500",
+#        "http://127.0.0.1:5500"
+#    ],
+#    allow_credentials=False,
+#    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+#    allow_headers=["Authorization", "Content-Type", "Accept"]
+#)
+
+# Register backend routes
 app.include_router(admin_router)
 app.include_router(openrouter_router)
 app.include_router(polymarket_router)
 app.include_router(agents_router)
-security = HTTPBearer()
+
+
+
 
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY")
 
-# stand-ins until the marketplace has real teams. prices are in cents, and they live
-# here instead of the page so a user can't edit the price in their browser
-MOCK_TEAMS = {
-    "mock-geopolitics": {"name": "Geopolitics Team", "price": 999},
-    "mock-sports-betting": {"name": "Sports Betting Team", "price": 1499},
-}
+# Fixed demonstration price: $10.00
+DEMO_TEAM_PRICE_CENTS = 1000
 
 #allowed agent models, can change when verified what AI models we are using
 ALLOWED_AGENT_MODELS = {
@@ -418,6 +436,29 @@ def update_team_cap(
         "id": updated_team["id"],
         "daily_trade_cap" : updated_team["daily_trade_cap"]
     }
+
+
+
+@app.get("/marketplace/teams")
+def get_marketplace_teams():
+
+    # Connect to Supabase using the server-side client
+    db = create_client(
+        SUPABASE_URL,
+        SUPABASE_SECRET_KEY
+    )
+
+    # Retrieve active teams from the catalog
+    result = (
+        db.table("teams")
+        .select("id, name, description, is_active")
+        .eq("is_active", True)
+        .order("name")
+        .execute()
+    )
+
+    return result.data or []
+
 
 
 @app.patch("/my-teams/{user_team_id}/status")
@@ -907,38 +948,117 @@ def checkout(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ):
-    team = MOCK_TEAMS.get(details.team_id)
-    if not team:
-        raise HTTPException(status_code=404, detail="That team doesn't exist")
+    # Demo purchases must use Stripe test mode
+    if not (stripe.api_key or "").startswith("sk_test_"):
+        raise HTTPException(
+            status_code=503,
+            detail="Stripe test mode is not configured"
+        )
 
-    # ask Supabase who the token belongs to instead of trusting a user id from the page
-    client = create_client(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY)
+    # Authenticate the buyer
+    auth_client = create_client(
+        SUPABASE_URL,
+        SUPABASE_PUBLISHABLE_KEY
+    )
+
     try:
-        user = client.auth.get_user(credentials.credentials).user
+        user = auth_client.auth.get_user(
+            credentials.credentials
+        ).user
     except AuthApiError:
-        raise HTTPException(status_code=401, detail="Please log in again")
+        raise HTTPException(
+            status_code=401,
+            detail="Please log in again"
+        )
 
-    # send the user back to whichever site they came from (localhost, preview, or production)
-    site = request.headers.get("origin", "https://aigentflow.vercel.app")
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Please log in again"
+        )
 
-    # the webhook reads user_id and team_id from metadata to grant the team, so keep these names
-    metadata = {"user_id": user.id, "team_name": details.team_id}
+    db = create_client(
+        SUPABASE_URL,
+        SUPABASE_SECRET_KEY
+    )
+
+    # Find the actual catalog team
+    team_result = (
+        db.table("teams")
+        .select("id, name, is_active")
+        .eq("id", details.team_id)
+        .eq("is_active", True)
+        .execute()
+    )
+
+    if not team_result.data:
+        raise HTTPException(
+            status_code=404,
+            detail="Team is unavailable"
+        )
+
+    team = team_result.data[0]
+
+    # Prevent purchasing an already owned team
+    existing = (
+        db.table("user_teams")
+        .select("id")
+        .eq("user_id", user.id)
+        .eq("team_name", team["name"])
+        .eq("owned", True)
+        .limit(1)
+        .execute()
+    )
+
+    if existing.data:
+        raise HTTPException(
+            status_code=409,
+            detail="You already own this team"
+        )
+
+    # Use a configured frontend URL, not an arbitrary
+    # request Origin, for Stripe's return destination
+    site = os.getenv("MARKETPLACE_BASE_URL")
+
+    if not site or not (
+        site.startswith("https://")
+        or site.startswith("http://localhost:")
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Marketplace return URL is not configured"
+        )
+
+    metadata = {
+        "user_id": str(user.id),
+        "team_id": str(team["id"]),
+        "team_name": team["name"]
+    }
 
     session = stripe.checkout.Session.create(
         mode="payment",
         line_items=[{
             "price_data": {
                 "currency": "usd",
-                "product_data": {"name": team["name"]},
-                "unit_amount": team["price"]
+                "product_data": {
+                    "name": team["name"]
+                },
+                "unit_amount": DEMO_TEAM_PRICE_CENTS
             },
             "quantity": 1
         }],
         metadata=metadata,
-        # also copy it onto the payment so it shows up on the Payments page in the Stripe dashboard
-        payment_intent_data={"metadata": metadata},
-        success_url=f"{site}/marketplace.html?checkout=success",
-        cancel_url=f"{site}/marketplace.html?checkout=canceled"
+        payment_intent_data={
+            "metadata": metadata
+        },
+        success_url=(
+            f"{site.rstrip('/')}/marketplace.html"
+            "?checkout=success"
+        ),
+        cancel_url=(
+            f"{site.rstrip('/')}/marketplace.html"
+            "?checkout=canceled"
+        )
     )
 
     return {"url": session.url}
@@ -947,74 +1067,115 @@ def checkout(
 # getting the payment info from stripe
 @app.post("/webhook")
 async def stripe_webhook(request: Request):
-    print("WEBHOOK VERSION: team_name-fix-v2", flush=True)
 
     body = await request.body()
-    sig = request.headers.get("stripe-signature")
-    secret = os.getenv("STRIPE_WEBHOOK_SECRET")
+    signature = request.headers.get("stripe-signature")
+    webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET")
 
-    if not secret:
-        raise HTTPException(status_code=500, detail="Missing webhook secret")
+    if not webhook_secret or not signature:
+        raise HTTPException(
+            status_code=400,
+            detail="Webhook configuration missing"
+        )
 
     try:
-        event = stripe.Webhook.construct_event(body, sig, secret)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Bad webhook data")
-    except stripe.error.SignatureVerificationError:
-        raise HTTPException(status_code=400, detail="Bad signature")
+        event = stripe.Webhook.construct_event(
+            body,
+            signature,
+            webhook_secret
+        )
+    except (ValueError, stripe.error.SignatureVerificationError):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid webhook signature or payload"
+        )
 
-    if event["type"] == "checkout.session.completed" or event["type"] == "checkout.session.async_payment_succeeded":
-        # newer stripe versions return an object without .get(), so make it a normal dict
-        session = event["data"]["object"].to_dict()
+    # Only process test-mode payment events
+    if event.get("livemode", True):
+        raise HTTPException(
+            status_code=403,
+            detail="Live payments are disabled for this demo"
+        )
 
-        if session.get("payment_status") != "paid":
-            return {"status": "pending"}
+    if event["type"] not in (
+        "checkout.session.completed",
+        "checkout.session.async_payment_succeeded"
+    ):
+        return {"status": "ignored"}
 
-        info = session.get("metadata") or {}
-        user_id = info.get("user_id")
-        team_id = info.get("team_id")
+    session = event["data"]["object"]
 
-        if not user_id or not team_id:
-            raise HTTPException(status_code=400, detail="Missing user or team")
-      
-        # save the purchase to supabase
-        try:
-            db = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
+    # Only grant ownership after payment is confirmed
+    if session.get("payment_status") != "paid":
+        return {"status": "pending"}
 
-            purchase = {
+    metadata = session.get("metadata") or {}
+
+    user_id = metadata.get("user_id")
+    team_id = metadata.get("team_id")
+    team_name = metadata.get("team_name")
+    session_id = session.get("id")
+
+    if not all((user_id, team_id, team_name, session_id)):
+        raise HTTPException(
+            status_code=400,
+            detail="Missing checkout metadata"
+        )
+
+    if session.get("amount_total") != DEMO_TEAM_PRICE_CENTS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unexpected payment amount"
+        )
+
+    db = create_client(
+        SUPABASE_URL,
+        SUPABASE_SECRET_KEY
+    )
+
+    # Validate the purchased catalog team
+    team_result = (
+        db.table("teams")
+        .select("id, name")
+        .eq("id", team_id)
+        .eq("name", team_name)
+        .limit(1)
+        .execute()
+    )
+
+    if not team_result.data:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid purchased team"
+        )
+
+    try:
+        # Save the purchase, keyed by Stripe session ID
+        db.table("purchases").upsert(
+            {
                 "user_id": user_id,
-                "team_name": team_id,
-                "stripe_session_id": session["id"]
-            }
+                "team_id": team_id,
+                "stripe_session_id": session_id
+            },
+            on_conflict="stripe_session_id"
+        ).execute()
 
-            print(
-                "USER_TEAMS UPSERT:",
-                "columns=", list(owned_team.keys()),
-                "on_conflict=user_id,team_name",
-                flush=True,
-            )
-            db.table("purchases").upsert(
-                purchase,
-                on_conflict="stripe_session_id"
-            ).execute()
-
-            # give the user their team
-            owned_team = {
+        # Grant ownership of the purchased team
+        db.table("user_teams").upsert(
+            {
                 "user_id": user_id,
-                "team_name": team_id,
-                "owned": True,
-            }
+                "team_name": team_name,
+                "owned": True
+            },
+            on_conflict="user_id,team_name"
+        ).execute()
 
-            db.table("user_teams").upsert(
-                owned_team,
-                on_conflict="user_id,team_name"
-            ).execute()
+    except Exception:
+        # Keep the event retryable; do not log secrets
+        print("Failed to persist demo purchase", flush=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save purchase"
+        )
 
-        except Exception as e:
-            print("Purchase error:", e)
-            raise HTTPException(
-                status_code=500,
-                detail="Could not save purchase"
-            )
-
-        return {"status": "received"}
+    return {"status": "received"}

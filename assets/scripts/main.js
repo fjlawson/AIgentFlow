@@ -1,5 +1,9 @@
 // vercel.json sends /api/* to the backend, so the site and API share one address
 export const API_URL = "/api";
+//Reece needed this, commenting out for commit
+//export const API_URL = window.location.hostname === "localhost"
+//        ? "http://localhost:8000/api"
+//        : "/api";
 
 const loginForm = document.getElementById("login-form");
 const registerForm = document.getElementById("register-form");
@@ -250,6 +254,107 @@ async function loadPolymarketStatus() {
   }
 }
 
+
+// Load active teams from the backend
+async function LoadMarketplaceTeams() {
+
+    const TeamContainer = document.getElementById(
+        "marketplace-teams"
+    );
+
+    const Status = document.getElementById(
+        "marketplace-status"
+    );
+
+    // Only run on the Marketplace page
+    if (!TeamContainer || !Status) {
+        return;
+    }
+
+    Status.hidden = false;
+    Status.textContent = "Loading available teams...";
+
+    try {
+        const Teams = await apiRequest(
+            "/marketplace/teams"
+        );
+
+        console.log("Marketplace Teams:", Teams);
+
+        TeamContainer.replaceChildren();
+
+        if (Teams.length === 0) {
+            Status.textContent =
+                "No teams are currently available.";
+            return;
+        }
+
+        Teams.forEach(function (Team) {
+            CreateMarketplaceTeamCard(Team);
+        });
+
+        Status.hidden = true;
+
+    } catch (error) {
+
+        console.error(
+            "Unable to load Marketplace Teams:",
+            error
+        );
+
+        Status.hidden = false;
+        Status.textContent =
+            "Unable to load available teams.";
+    }
+}
+
+
+// Create one marketplace card
+function CreateMarketplaceTeamCard(Team) {
+
+    const Container = document.getElementById(
+        "marketplace-teams"
+    );
+
+    const Template = document.getElementById(
+        "marketplace-team-template"
+    );
+
+    const Card = Template.content.cloneNode(true);
+
+    // Display team information
+    Card.querySelector(
+        '[data-field="team-name"]'
+    ).textContent = Team.name;
+
+    Card.querySelector(
+        '[data-field="team-description"]'
+    ).textContent =
+        Team.description || "No description available.";
+
+    // Pricing is not currently stored in teams
+    Card.querySelector(
+        '[data-field="team-price"]'
+    ).textContent = "$10.00";
+
+    // Keep purchasing disabled until the Stripe
+    // checkout flow accepts real catalog-team IDs
+    const BuyButton = Card.querySelector(
+        '[data-action="purchase-team"]'
+    );
+
+    BuyButton.dataset.team = Team.id;
+    BuyButton.textContent = "Buy Team";
+    BuyButton.disabled = false;
+
+    BuyButton.addEventListener("click", function () {
+    startCheckout(BuyButton);
+    });
+
+    Container.appendChild(Card);
+}
+
+
 async function savePolymarketKey(button) {
   button.disabled = true;
   showPolymarketStatus("Checking key...");
@@ -279,6 +384,8 @@ if (polymarketKeyIdInput) {
   saveButton.addEventListener("click", () => savePolymarketKey(saveButton));
   loadPolymarketStatus();
 }
+
+window.LoadMarketplaceTeams = LoadMarketplaceTeams;
 
 // --------------------------------------------------------------------
 // Admin panel access control
@@ -453,4 +560,12 @@ const isAdminPage =
 
 if (!isAdminPage) {
   initializeAuthorization();
+}
+
+if (document.getElementById("marketplace-teams")) {
+    authReady.then(function (user) {
+        if (user) {
+            LoadMarketplaceTeams();
+        }
+    });
 }
