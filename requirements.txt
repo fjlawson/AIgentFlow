@@ -5,3 +5,4 @@ python-dotenv
 httpx
 stripe
 cryptography
+psycopg[binary]

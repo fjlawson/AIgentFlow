@@ -405,11 +405,40 @@ function CreateOwnedTeamCard(Team){
         RunStatus.textContent = "Agents are researching markets...";
 
         try {
-            const Result = await apiRequest(`/agents/run-owned/${Team.id}`,
-            {
-                method: "POST"
-            }
-        );
+
+const TradingSettings = await apiRequest("/polymarket/key");
+
+let LiveExecution = false;
+
+if (TradingSettings.mode === "live") {
+    if (!TradingSettings.saved) {
+        RunStatus.textContent =
+            "Add your Polymarket API key in Settings first.";
+        return;
+    }
+
+    LiveExecution = window.confirm(
+        "Authorize this AI team to automatically place " +
+        "a real-money trade using your Polymarket account? " +
+        "You may lose money."
+    );
+
+    if (!LiveExecution) {
+        RunStatus.textContent = "Live execution cancelled.";
+        return;
+    }
+}
+
+const Result = await apiRequest(`/agents/run-owned/${Team.id}`, {
+    method: "POST",
+    headers: {
+        "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+        live_execution: LiveExecution
+    })
+});
+
 
         //debug log
         console.log("Agent run completed: ", Result);
