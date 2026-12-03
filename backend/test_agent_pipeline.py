@@ -7,7 +7,7 @@ import agents
 
 class TestAgentPipeline(unittest.TestCase):
 
-    def run_pipeline(self, stance, paper=False):
+    def run_pipeline(self, stance, paper=False, live=False):
         market = {
             "slug": "test-market",
             "yes_price": 0.50,
@@ -90,8 +90,23 @@ class TestAgentPipeline(unittest.TestCase):
             ) as model,
             patch.object(
                 agents.polymarket, "get_mode",
-                return_value="paper"
+                return_value="live" if live else "paper"
             ),
+            patch.object(
+                agents.polymarket,
+                "require_live_agent_authorization"
+            ) as authorize,
+            patch.object(
+                agents,
+                "execute_live_decision",
+                return_value={
+                    "status": "skipped" if stance == "NO_TRADE"
+                    else "submitted",
+                    "mode": "live",
+                    "reason": "NO_TRADE" if stance == "NO_TRADE"
+                    else None
+                }
+            ) as live_execute,
             patch.object(
                 agents.polymarket, "enforce_paper_daily_cap"
             ) as cap,
@@ -107,6 +122,7 @@ class TestAgentPipeline(unittest.TestCase):
                     team_id="test-team",
                     market_slug="test-market",
                     paper_execution=paper,
+                    live_execution=live,
                     paper_quantity=5,
                     paper_limit_price=0.50
                 ),
@@ -133,7 +149,7 @@ class TestAgentPipeline(unittest.TestCase):
 
             self.assertEqual(
                 len(activity_rows),
-                7 if paper else 6
+                7 if paper or live else 6
             )
 
             self.assertEqual(
@@ -164,7 +180,28 @@ class TestAgentPipeline(unittest.TestCase):
                 )
             )
 
-            if not paper:
+            if live:
+                self.assertEqual(result["mode"], "live")
+                self.assertEqual(
+                    result["execution"]["status"],
+                    "skipped" if stance == "NO_TRADE"
+                    else "submitted"
+                )
+
+                authorize.assert_called_once_with(
+                    "test-user", True
+                )
+
+                live_execute.assert_called_once()
+                self.assertEqual(
+                    live_execute.call_args.kwargs["final_stance"],
+                    stance
+                )
+
+                order.assert_not_called()
+                cap.assert_not_called()
+
+            elif not paper:
                 self.assertEqual(result["mode"], "read_only")
                 self.assertIsNone(result["execution"])
                 order.assert_not_called()
@@ -209,6 +246,15 @@ class TestAgentPipeline(unittest.TestCase):
 
     def test_paper_no(self):
         self.run_pipeline("NO", paper=True)
+
+    def test_live_yes(self):
+        self.run_pipeline("YES", live=True)
+
+    def test_live_no(self):
+        self.run_pipeline("NO", live=True)
+
+    def test_live_no_trade(self):
+        self.run_pipeline("NO_TRADE", live=True)
 
 
 if __name__ == "__main__":

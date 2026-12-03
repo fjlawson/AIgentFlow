@@ -1,8 +1,10 @@
 import json
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 from datetime import datetime, timezone
 from uuid import UUID
+from contextlib import contextmanager
+from live_execution_lock import live_execution_lock
 
 from openrouter import ask_model, get_user_id, get_admin_client
 import polymarket_tools
@@ -26,6 +28,10 @@ class RunTeamRequest(BaseModel):
     paper_execution: bool = False
     paper_quantity: int | None = None
     paper_limit_price: float | None = None
+    live_execution: StrictBool = False
+
+class RunOwnedTeamRequest(BaseModel):
+    live_execution: StrictBool = False
 
 def log_activity(
     db,
@@ -51,6 +57,148 @@ def log_activity(
         )
 
         return False
+
+
+@contextmanager
+def live_order_guard(
+    user_id,
+    team_id,
+    user_team_id,
+    team_name,
+    confirmed
+):
+    with live_execution_lock(user_id):
+        polymarket.require_live_agent_authorization(
+            user_id,
+            confirmed
+        )
+
+        db = get_admin_client()
+
+        result = (
+            db.table("user_teams")
+            .select("id,is_enabled,daily_trade_cap")
+            .eq("id", user_team_id)
+            .eq("user_id", user_id)
+            .eq("team_name", team_name)
+            .eq("owned", True)
+            .execute()
+        )
+
+        if len(result.data or []) != 1:
+            raise HTTPException(
+                status_code=403,
+                detail="Team ownership could not be verified"
+            )
+
+        ownership = result.data[0]
+
+        if ownership.get("is_enabled") is not True:
+            raise HTTPException(
+                status_code=403,
+                detail="This team is disabled"
+            )
+
+        polymarket.enforce_live_daily_cap(
+            user_id,
+            team_id,
+            ownership["daily_trade_cap"]
+        )
+
+        yield
+
+def execute_live_decision(
+    user_id,
+    team_id,
+    user_team_id,
+    team_name,
+    market_snapshot,
+    final_stance,
+    team_duration,
+    confirmed
+):
+    if final_stance not in ("YES", "NO"):
+        return {
+            "status": "skipped",
+            "mode": "live",
+            "reason": "NO_TRADE"
+        }
+
+    if not market_snapshot:
+        raise HTTPException(
+            status_code=400,
+            detail="A verified market is required"
+        )
+
+    market_slug = market_snapshot["market"]["slug"]
+
+    parameters = polymarket.get_paper_order_parameters(
+        market_snapshot,
+        final_stance
+    )
+
+    if parameters is None:
+        return {
+            "status": "skipped",
+            "mode": "live",
+            "reason": "NO_SUITABLE_ORDER_PARAMETERS"
+        }
+
+    quantity = parameters["quantity"]
+    limit_price = parameters["limit_price"]
+
+    with live_order_guard(
+        user_id,
+        team_id,
+        user_team_id,
+        team_name,
+        confirmed
+    ):
+        duration = (
+            team_duration
+            or market_snapshot["market"].get("horizon")
+        )
+
+        if duration in ("5m", "15m"):
+            reason = validate_crypto_paper_order(
+                market_slug,
+                duration,
+                final_stance,
+                quantity,
+                limit_price
+            )
+
+            if reason:
+                return {
+                    "status": "skipped",
+                    "mode": "live",
+                    "reason": reason
+                }
+        else:
+            return {
+                "status": "skipped",
+                "mode": "live",
+                "reason": "LIVE_MARKET_NOT_SUPPORTED"
+            }
+
+        order = polymarket.place_order(
+            user_id=user_id,
+            slug=market_slug,
+            outcome=final_stance.lower(),
+            quantity=quantity,
+            limit_price=limit_price,
+            team_id=team_id
+        )
+
+        return {
+            "status": (
+                "rejected" if order.get("status") == "rejected"
+                else "submitted"
+            ),
+            "mode": "live",
+            "order": order
+        }
+
 
 def execute_paper_decision(
     user_id,
@@ -172,10 +320,22 @@ def run_team(
     details: RunTeamRequest,
     user_id=Depends(get_user_id)
 ):
+    if details.live_execution:
+        if details.paper_execution:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot request paper and live execution together"
+            )
+
+        polymarket.require_live_agent_authorization(
+            user_id,
+            details.live_execution
+        )
+
     db = get_admin_client()
     if details.paper_execution:
         if polymarket.get_mode() != "paper":
-            raise HTTPException(
+                raise HTTPException(
                 status_code=403,
                 detail="Agent execution requires paper mode"
             )
@@ -386,7 +546,12 @@ def run_team(
     market_snapshot = None
 
         # Automatically select a market for categorized teams
-    if (team_category or details.paper_execution) and not details.market_slug:
+    if (
+        team_category
+        or details.paper_execution
+        or details.live_execution
+        ) and not details.market_slug:
+
         if team_duration:
             candidates = polymarket.list_crypto_duration_markets(
                 team_duration
@@ -456,7 +621,11 @@ def run_team(
                 "team_id": details.team_id,
                 "team_name": team_name,
                 "user_team_id": user_team_id,
-                "mode": "paper" if details.paper_execution else "read_only",
+                "mode": (
+                "live" if details.live_execution
+                    else "paper" if details.paper_execution
+                    else "read_only"
+                ),
                 "market_slug": None,
                 "market_snapshot": None,
                 "final_stance": "NO_TRADE",
@@ -791,20 +960,34 @@ def run_team(
                 quantity=quantity,
                 limit_price=limit_price
             )
+    elif details.live_execution:
+        execution = execute_live_decision(
+            user_id=user_id,
+            team_id=details.team_id,
+            user_team_id=user_team_id,
+            team_name=team_name,
+            market_snapshot=market_snapshot,
+            final_stance=final_stance,
+            team_duration=team_duration,
+            confirmed=details.live_execution
+        )
     if execution is not None:
         if execution["status"] == "submitted":
             log_activity(
                 db,
                 user_team_id,
                 "trade",
-                "Paper order submitted (simulation only)"
+                "Live order submitted"
+                if execution.get("mode") == "live"
+                else "Paper order submitted (simulation only)"
             )
         elif execution["status"] == "skipped":
             log_activity(
                 db,
                 user_team_id,
                 "system",
-                "Paper execution skipped: NO_TRADE"
+                f"{execution.get('mode', 'paper').capitalize()} "
+                f"execution skipped: {execution.get('reason', 'UNKNOWN')}"
             )
     log_activity(
         db,
@@ -818,7 +1001,8 @@ def run_team(
         "team_name": team_name,
         "user_team_id": user_team_id,
         "mode": (
-            "paper" if details.paper_execution
+            "live" if details.live_execution
+            else "paper" if details.paper_execution
             else "read_only"
         ),
         "market_slug": details.market_slug,
@@ -832,7 +1016,8 @@ def run_team(
 @router.post("/run-owned/{user_team_id}")
 def run_owned_team(
     user_team_id: UUID,
-    user_id=Depends(get_user_id)
+    user_id=Depends(get_user_id),
+    request_body: RunOwnedTeamRequest | None = None
 ):
     db = get_admin_client()
 
@@ -876,10 +1061,20 @@ def run_owned_team(
         )
 
 # Enable automatic execution in paper mode only
+    live_requested = (
+        request_body.live_execution
+        if request_body is not None
+        else False
+    )
+
     request = RunTeamRequest(
-    team_id=catalog.data[0]["id"],
-    paper_execution=polymarket.get_mode() == "paper"
-)
+        team_id=catalog.data[0]["id"],
+        paper_execution=(
+            polymarket.get_mode() == "paper"
+            and not live_requested
+        ),
+        live_execution=live_requested
+    )
 
     result = run_team(
         details=request,

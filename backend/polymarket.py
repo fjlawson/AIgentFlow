@@ -49,6 +49,7 @@ def public_get(path, params=None):
     return response.json()
 
 
+
 def find_credentials(user_id):
     result = (
         get_admin_client().table("api_keys")
@@ -57,20 +58,46 @@ def find_credentials(user_id):
         .eq("provider", "polymarket")
         .execute()
     )
+
     if result.data:
         try:
-            decrypted = get_fernet().decrypt(result.data[0]["encrypted_key"].encode())
+            decrypted = get_fernet().decrypt(
+                result.data[0]["encrypted_key"].encode()
+            )
         except InvalidToken:
-            raise HTTPException(status_code=400, detail="Your saved key can't be read. Please save it again")
+            raise HTTPException(
+                status_code=400,
+                detail="Your saved key can't be read. Please save it again"
+            )
+
         return json.loads(decrypted)
 
-    # users without their own key trade on the demo account from the server env
-    key_id = os.getenv("POLYMARKET_KEY_ID")
-    secret_key = os.getenv("POLYMARKET_SECRET_KEY")
-    if not key_id or not secret_key:
-        raise HTTPException(status_code=400, detail="Add your Polymarket key in Settings first")
-    return {"key_id": key_id, "secret_key": secret_key}
+    raise HTTPException(
+        status_code=400,
+        detail="Add your own Polymarket API key in Settings before trading"
+    )
 
+
+def require_live_agent_authorization(user_id, confirmed):
+    if confirmed is not True:
+        raise HTTPException(
+            status_code=403,
+            detail="Explicit live trading authorization is required"
+        )
+
+    if get_mode() != "live":
+        raise HTTPException(
+            status_code=403,
+            detail="Live trading mode is not enabled"
+        )
+
+    if os.getenv("ALLOW_LIVE_AGENT_EXECUTION", "false").lower() != "true":
+        raise HTTPException(
+            status_code=403,
+            detail="Automatic live trading is disabled"
+        )
+
+    return find_credentials(user_id)
 
 def signed_request(creds, method, path, params=None, body=None):
     secret = base64.b64decode(creds["secret_key"])
@@ -380,7 +407,7 @@ def order_updates(order, outcome):
         "avg_fill_price": float(avg) if avg and float(avg) else None
     }
 
-def paper_orders_today(user_id, team_id):
+def orders_today(user_id, team_id, mode):
     start_of_day = datetime.now(timezone.utc).replace(
         hour=0,
         minute=0,
@@ -393,7 +420,7 @@ def paper_orders_today(user_id, team_id):
         .select("id", count="exact")
         .eq("user_id", user_id)
         .eq("team_id", team_id)
-        .eq("mode", "paper")
+        .eq("mode", mode)
         .gt("quantity", 0)
         .neq("status", "rejected")
         .gte("created_at", start_of_day.isoformat())
@@ -407,6 +434,33 @@ def paper_orders_today(user_id, team_id):
         )
 
     return result.count
+
+def paper_orders_today(user_id, team_id):
+    return orders_today(user_id, team_id, "paper")
+
+
+def live_orders_today(user_id, team_id):
+    return orders_today(user_id, team_id, "live")
+
+
+def enforce_live_daily_cap(user_id, team_id, daily_cap):
+    if type(daily_cap) is not int or not 0 <= daily_cap <= 50:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid daily trade cap"
+        )
+
+    if daily_cap == 0:
+        raise HTTPException(
+            status_code=403,
+            detail="Daily trade cap is set to zero"
+        )
+
+    if live_orders_today(user_id, team_id) >= daily_cap:
+        raise HTTPException(
+            status_code=403,
+            detail="Daily live trade cap reached"
+        )
 
 def enforce_paper_daily_cap(user_id, team_id, daily_cap):
     if type(daily_cap) is not int or not 0 <= daily_cap <= 50:
@@ -427,6 +481,73 @@ def enforce_paper_daily_cap(user_id, team_id, daily_cap):
             detail="Daily trade cap reached"
         )
 
+def live_available_cash(user_id):
+    creds = find_credentials(user_id)
+
+    response = signed_request(
+        creds,
+        "GET",
+        "/v1/account/balances"
+    )
+
+    for balance in response.get("balances", []):
+        if balance.get("currency") == "USD":
+            try:
+                cash = float(balance["buyingPower"])
+
+                if math.isfinite(cash) and cash >= 0:
+                    return cash
+
+            except (KeyError, TypeError, ValueError):
+                break
+
+    raise HTTPException(
+        status_code=502,
+        detail="Unable to verify available live funds"
+    )
+
+def preview_live_order(user_id, order_body):
+    creds = find_credentials(user_id)
+
+    response = signed_request(
+        creds,
+        "POST",
+        "/v1/order/preview",
+        body={"request": order_body}
+    )
+
+    order = response.get("order")
+
+    if not isinstance(order, dict) or not order:
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to verify order preview"
+        )
+
+    return order
+
+
+def ensure_no_unconfirmed_live_orders(user_id):
+    result = (
+        get_admin_client().table("polymarket_orders")
+        .select("id")
+        .eq("user_id", user_id)
+        .eq("mode", "live")
+        .eq("status", "open")
+        .is_("exchange_order_id", "null")
+        .limit(1)
+        .execute()
+    )
+
+    if result.data:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A previous live order is awaiting confirmation. "
+                "Reconcile it before placing another order."
+            )
+        )
+
 def place_order(
     user_id,
     slug,
@@ -445,39 +566,73 @@ def place_order(
             status_code=403,
             detail="Only paper trading is permitted for this request"
         )
-    
+
     if outcome not in ("yes", "no"):
-        raise HTTPException(status_code=422, detail="Outcome must be yes or no")
+        raise HTTPException(
+            status_code=422,
+            detail="Outcome must be yes or no"
+        )
 
     market = get_market(slug)
+
     if market["status"] != "MARKET_STATUS_OPEN":
-        raise HTTPException(status_code=400, detail="That market isn't open for trading")
+        raise HTTPException(
+            status_code=400,
+            detail="That market isn't open for trading"
+        )
 
     tick = market.get("orderPriceMinTickSize") or 0.01
     price = round(round(limit_price / tick) * tick, 4)
+
     if not 0.01 <= price <= 0.99:
-        raise HTTPException(status_code=400, detail="Price must be between 0.01 and 0.99")
+        raise HTTPException(
+            status_code=400,
+            detail="Price must be between 0.01 and 0.99"
+        )
 
     min_qty = market.get("minimumTradeQty") or 1
+
     if min_qty >= 1:
         quantity = math.floor(quantity)
     else:
         quantity = math.floor(quantity * 100 + 1e-9) / 100
-    if quantity < min_qty:
-        raise HTTPException(status_code=400, detail=f"The smallest order for this market is {min_qty}")
 
-    if round(quantity * price, 6) > MAX_TRADE_DOLLARS:
+    if quantity < min_qty:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The smallest order for this market is {min_qty}"
+        )
+
+    order_cost = round(quantity * price, 6)
+
+    if mode == "live":
+        fee_reserve = math.ceil(
+            quantity * 0.0695 * 0.25 * 100
+        ) / 100
+
+        order_cost = round(order_cost + fee_reserve, 6)
+
+    if order_cost > MAX_TRADE_DOLLARS:
         raise HTTPException(
             status_code=400,
             detail=f"One order can't cost more than ${MAX_TRADE_DOLLARS}"
         )
 
     if mode == "paper":
-        if round(quantity * price, 6) > paper_available_cash(user_id):
+        if order_cost > paper_available_cash(user_id):
             raise HTTPException(
                 status_code=400,
                 detail="Insufficient available paper funds"
             )
+
+    elif mode == "live":
+        if order_cost > live_available_cash(user_id):
+            raise HTTPException(
+                status_code=400,
+                detail="Insufficient available live funds"
+            )
+
+
 
     # agents would otherwise keep adding to the same market every run
     if has_stake(user_id, slug, mode = mode):
@@ -498,7 +653,84 @@ def place_order(
         "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=expires_in_minutes)).isoformat()
     }
 
+
     if mode == "live":
+        ensure_no_unconfirmed_live_orders(user_id)
+
+        creds = find_credentials(user_id)
+        db = get_admin_client()
+
+        # Record the order before contacting the exchange.
+        row["status"] = "open"
+        row["exchange_order_id"] = None
+
+        pending = db.table("polymarket_orders").insert(
+            row
+        ).execute().data[0]
+
+        try:
+            created = signed_request(
+                creds,
+                "POST",
+                "/v1/orders",
+                body={
+                    "marketSlug": slug,
+                    "intent": (
+                        "ORDER_INTENT_BUY_LONG"
+                        if outcome == "yes"
+                        else "ORDER_INTENT_BUY_SHORT"
+                    ),
+                    "type": "ORDER_TYPE_LIMIT",
+                    "price": {
+                        "value": str(exchange_price(outcome, price)),
+                        "currency": "USD"
+                    },
+                    "quantity": quantity,
+                    "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+                    "manualOrderIndicator":
+                        "MANUAL_ORDER_INDICATOR_AUTOMATIC"
+                }
+            )
+        except HTTPException:
+            raise HTTPException(
+                status_code=502,
+                detail="Order submission uncertain. Reconciliation required."
+            )
+
+        exchange_id = created.get("id")
+
+        if not exchange_id:
+            raise HTTPException(
+                status_code=502,
+                detail="Missing exchange order ID. Reconciliation required."
+            )
+
+        saved = (
+            db.table("polymarket_orders")
+            .update({"exchange_order_id": exchange_id})
+            .eq("id", pending["id"])
+            .eq("user_id", user_id)
+            .execute()
+        ).data[0]
+
+        try:
+            order = signed_request(
+                creds,
+                "GET",
+                f"/v1/order/{exchange_id}"
+            )["order"]
+        except HTTPException:
+            return saved
+
+        return (
+            db.table("polymarket_orders")
+            .update(order_updates(order, outcome))
+            .eq("id", pending["id"])
+            .eq("user_id", user_id)
+            .execute()
+        ).data[0]
+
+
         creds = find_credentials(user_id)
         created = signed_request(creds, "POST", "/v1/orders", body={
             "marketSlug": slug,
@@ -540,6 +772,9 @@ def sync_orders(user_id):
 
     updated = []
     for row in rows:
+        if row["mode"] == "live" and not row.get("exchange_order_id"):
+            continue
+
         expired = datetime.fromisoformat(row["expires_at"]) <= datetime.now(timezone.utc)
         changes = {}
 
