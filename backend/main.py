@@ -31,8 +31,18 @@ SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY")
 # stand-ins until the marketplace has real teams. prices are in cents, and they live
 # here instead of the page so a user can't edit the price in their browser
 MOCK_TEAMS = {
-    "mock-geopolitics": {"name": "Geopolitics Team", "price": 999},
-    "mock-sports-betting": {"name": "Sports Betting Team", "price": 1499},
+    "polymarket-betting": {
+        "name": "Polymarket Betting Team",
+        "price": 0
+    },
+    "crypto-5m": {
+        "name": "Crypto 5-Minute Team",
+        "price": 999
+    },
+    "crypto-15m": {
+        "name": "Crypto 15-Minute Team",
+        "price": 999
+    }
 }
 
 #allowed agent models, can change when verified what AI models we are using
@@ -940,7 +950,10 @@ def checkout(
         }],
         metadata=metadata,
         # also copy it onto the payment so it shows up on the Payments page in the Stripe dashboard
-        payment_intent_data={"metadata": metadata},
+    **(
+        {"payment_intent_data": {"metadata": metadata}}
+        if team["price"] > 0 else {}
+    ),
         success_url=f"{site}/marketplace.html?checkout=success",
         cancel_url=f"{site}/marketplace.html?checkout=canceled"
     )
@@ -971,7 +984,14 @@ async def stripe_webhook(request: Request):
         # newer stripe versions return an object without .get(), so make it a normal dict
         session = event["data"]["object"].to_dict()
 
-        if session.get("payment_status") != "paid":
+        payment_status = session.get("payment_status")
+
+        if payment_status != "paid" and not (
+            payment_status == "no_payment_required"
+            and session.get("amount_total") == 0
+            and session.get("mode") == "payment"
+            and session.get("status") == "complete"
+        ):
             return {"status": "pending"}
 
         info = session.get("metadata") or {}
