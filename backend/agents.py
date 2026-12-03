@@ -397,21 +397,77 @@ def run_team(
                 limit=50
             )
 
-        candidates = [
-            market for market in candidates
-            if (not team_category or market.get("category") == team_category)
-            and market.get("slug")
-            and market.get("yes_price") is not None
-            and market.get("no_price") is not None
-        ]
+        suitable_markets = []
 
-        if not candidates:
-            raise HTTPException(
-                status_code=404,
-                detail="No suitable markets found for this team"
+        for market in candidates:
+            if team_category and market.get("category") != team_category:
+                continue
+
+            if not market.get("slug"):
+                continue
+
+            # Avoid crypto markets approaching expiration
+            if team_duration:
+                try:
+                    window_end = datetime.fromisoformat(
+                        market["window_end"].replace("Z", "+00:00")
+                    )
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+
+                remaining = (
+                    window_end - datetime.now(timezone.utc)
+                ).total_seconds()
+
+                if remaining < 120:
+                    continue
+
+            # Check executable prices and liquidity
+            book = polymarket.get_book(market["slug"])
+
+            snapshot = {
+                "market": market,
+                "order_book": book
+            }
+
+            yes_order = polymarket.get_paper_order_parameters(
+                snapshot, "YES"
             )
 
-        details.market_slug = candidates[0]["slug"]
+            no_order = polymarket.get_paper_order_parameters(
+                snapshot, "NO"
+            )
+
+            if yes_order is None or no_order is None:
+                continue
+
+            suitable_markets.append(market)
+            break
+
+        if not suitable_markets:
+            log_activity(
+                db,
+                user_team_id,
+                "system",
+                "No suitable markets with sufficient liquidity. Trade skipped."
+            )
+
+            return {
+                "team_id": details.team_id,
+                "team_name": team_name,
+                "user_team_id": user_team_id,
+                "mode": "paper" if details.paper_execution else "read_only",
+                "market_slug": None,
+                "market_snapshot": None,
+                "final_stance": "NO_TRADE",
+                "execution": {
+                    "status": "skipped",
+                    "reason": "NO_SUITABLE_MARKET"
+                },
+                "agents": []
+            }
+
+        details.market_slug = suitable_markets[0]["slug"]
 
     if details.market_slug:
         market = json.loads(execute_tool(
