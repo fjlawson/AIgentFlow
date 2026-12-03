@@ -922,7 +922,11 @@ def checkout(
     site = request.headers.get("origin", "https://aigentflow.vercel.app")
 
     # the webhook reads user_id and team_id from metadata to grant the team, so keep these names
-    metadata = {"user_id": user.id, "team_name": details.team_id}
+    metadata = {
+    "user_id": user.id,
+    "team_id": details.team_id,
+    "team_name": team["name"]
+    }
 
     session = stripe.checkout.Session.create(
         mode="payment",
@@ -972,10 +976,16 @@ async def stripe_webhook(request: Request):
 
         info = session.get("metadata") or {}
         user_id = info.get("user_id")
-        team_id = info.get("team_id")
+        team_id = info.get("team_id") or info.get("team_name")
+        team = MOCK_TEAMS.get(team_id)
 
-        if not user_id or not team_id:
-            raise HTTPException(status_code=400, detail="Missing user or team")
+        if not user_id or not team:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing user or team"
+            )
+
+        team_name = team["name"]
       
         # save the purchase to supabase
         try:
@@ -983,16 +993,11 @@ async def stripe_webhook(request: Request):
 
             purchase = {
                 "user_id": user_id,
-                "team_name": team_id,
+                "team_name": team_name,
                 "stripe_session_id": session["id"]
             }
 
-            print(
-                "USER_TEAMS UPSERT:",
-                "columns=", list(owned_team.keys()),
-                "on_conflict=user_id,team_name",
-                flush=True,
-            )
+
             db.table("purchases").upsert(
                 purchase,
                 on_conflict="stripe_session_id"
@@ -1001,7 +1006,7 @@ async def stripe_webhook(request: Request):
             # give the user their team
             owned_team = {
                 "user_id": user_id,
-                "team_name": team_id,
+                "team_name": team_name,
                 "owned": True,
             }
 
