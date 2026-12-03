@@ -113,7 +113,7 @@ def execute_paper_decision(
         "order": order
     }
 
-@router.post("/run")
+
 def validate_crypto_paper_order(
     market_slug, team_duration, final_stance,
     quantity, limit_price
@@ -167,6 +167,7 @@ def validate_crypto_paper_order(
 
     return None
 
+@router.post("/run")
 def run_team(
     details: RunTeamRequest,
     user_id=Depends(get_user_id)
@@ -385,7 +386,7 @@ def run_team(
     market_snapshot = None
 
         # Automatically select a market for categorized teams
-    if team_category and not details.market_slug:
+    if (team_category or details.paper_execution) and not details.market_slug:
         if team_duration:
             candidates = polymarket.list_crypto_duration_markets(
                 team_duration
@@ -398,7 +399,7 @@ def run_team(
 
         candidates = [
             market for market in candidates
-            if market.get("category") == team_category
+            if (not team_category or market.get("category") == team_category)
             and market.get("slug")
             and market.get("yes_price") is not None
             and market.get("no_price") is not None
@@ -818,13 +819,28 @@ def run_owned_team(
             detail="Team catalog mapping is invalid"
         )
 
-    # Run research only; no orders are placed
+# Enable automatic execution in paper mode only
     request = RunTeamRequest(
-        team_id=catalog.data[0]["id"],
-        paper_execution=False
-    )
+    team_id=catalog.data[0]["id"],
+    paper_execution=polymarket.get_mode() == "paper"
+)
 
-    return run_team(
+    result = run_team(
         details=request,
         user_id=user_id
     )
+
+    execution = result.get("execution") or {}
+
+    if execution.get("status") == "submitted":
+        try:
+            polymarket.snapshot_portfolio(user_id)
+            result["portfolio_snapshot_saved"] = True
+        except Exception as error:
+            logger.warning(
+                "Portfolio snapshot failed: %s",
+                type(error).__name__
+            )
+            result["portfolio_snapshot_saved"] = False
+
+    return result
