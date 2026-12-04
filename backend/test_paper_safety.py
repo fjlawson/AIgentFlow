@@ -207,7 +207,7 @@ class TestPaperSafety(unittest.TestCase):
             )
 
     def test_invalid_daily_cap(self):
-        for cap in [-1, 51, 2.5, True]:
+        for cap in [-1, 201, 2.5, True]:
             with self.subTest(cap=cap):
                 with self.assertRaises(HTTPException) as error:
                     polymarket.enforce_paper_daily_cap(

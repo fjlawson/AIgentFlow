@@ -52,6 +52,7 @@ let FeedRefreshInProgress = false;
 const PORTFOLIO_REFRESH_MS = 60000;  //portfolio snapshot saved every minute
 let CurrentMode = "paper";      //paper or live, set when the portfolio loads
 let PortfolioRefreshTimer = null;
+const MAX_DAILY_CAP = 200;     //most trades a team can be allowed per day
 
 
 //####### Functions ########
@@ -283,7 +284,7 @@ function ShowTeamDetails(Team){
     //display the selected teams information
     DetailsTeamName.textContent = Team.name;
     DetailsTeamStatus.textContent = Team.is_enabled ? "Enabled" : "Disabled";
-    DetailsTeamCap.textContent = Team.daily_trade_cap + " / 50";
+    DetailsTeamCap.textContent = Team.daily_trade_cap + " / " + MAX_DAILY_CAP;
     DetailsTeamID.textContent = Team.id;
 
     //Open modal
@@ -296,9 +297,6 @@ function CreateOwnedTeamCard(Team){
     // Create the teams card
     const Card = document.createElement("article");
     Card.className="card team-card"
-
-    //Create maximum daily trade cap
-    const MAX_DAILY_CAP = 50;
 
     //Team name
     const TeamName = document.createElement("h3");
@@ -432,127 +430,204 @@ function CreateOwnedTeamCard(Team){
     RunStatus.className = "team-card__run-status";
     RunStatus.setAttribute("role","status");
 
-    //track this cards local running state
+    //track this cards local loop state
     let IsRunning = false;
+    let StopRequested = false;
+    let CancelWait = null;      //set while the card is counting down, ends the wait early
+    let WindowSeconds = null;   //crypto window length, remembered from the backend's waiting replies
 
     function UpdateRunButton(){
-        RunButton.disabled = IsRunning || Team.is_enabled !== true;
-        RunButton.textContent = IsRunning ? "Running..." : "▶ Run Team";
+        RunButton.disabled = !IsRunning && Team.is_enabled !== true;
+        RunButton.textContent = IsRunning ? "Stop" : "▶ Run Team";
 
     }
 
     RunButton.addEventListener("click", async function() {
 
-        if(IsRunning || !Team.is_enabled){
+        if(IsRunning){
+            StopRequested = true;
+            if(CancelWait){
+                CancelWait();
+            } else {
+                //the request can't be cancelled, so the loop ends once this run finishes
+                RunButton.disabled = true;
+                RunButton.textContent = "Stopping...";
+                RunStatus.textContent = "Stopping after this run...";
+            }
+            return;
+        }
+
+        if(!Team.is_enabled){
             return;
         }
 
         IsRunning = true;
+        StopRequested = false;
         UpdateRunButton();
 
         RunStatus.textContent = "Agents are researching markets...";
 
+        let LastText = "";
+
+        function RunOwned() {
+            return apiRequest(`/agents/run-owned/${Team.id}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    live_execution: LiveExecution
+                })
+            });
+        }
+
+        //resolves when the end time passes or Stop is clicked
+        function WaitUntil(EndTime, GetText) {
+            return new Promise(function(Resolve) {
+                const Timer = setInterval(ShowCountdown, 1000);
+
+                CancelWait = function() {
+                    clearInterval(Timer);
+                    CancelWait = null;
+                    Resolve();
+                };
+                ShowCountdown();
+
+                function ShowCountdown() {
+                    const Left = Math.max(0, Math.ceil((EndTime - Date.now()) / 1000));
+                    const Seconds = String(Left % 60).padStart(2, "0");
+                    RunStatus.textContent = GetText(`${Math.floor(Left / 60)}:${Seconds}`);
+
+                    if (Left === 0) {
+                        CancelWait();
+                    }
+                }
+            });
+        }
+
+        //a finished run can still be inside its window, so wait for the next one (3 seconds of buffer)
+        function NextWindowStart(Result) {
+            const WindowEnd = Date.parse(Result?.market_snapshot?.market?.window_end);
+            if (!Number.isNaN(WindowEnd)) {
+                return WindowEnd + 3000;
+            }
+            if (WindowSeconds) {
+                return (Math.floor(Date.now() / 1000 / WindowSeconds) + 1) * WindowSeconds * 1000 + 3000;
+            }
+            //not a crypto team, so there are no windows to loop on
+            return null;
+        }
+
+        async function RunLoop() {
+            while (!StopRequested) {
+                let NextStart = null;
+
+                try {
+                    const Result = await RunOwned();
+
+                    if (Result.duration) {
+                        WindowSeconds = Result.duration === "15m" ? 900 : 300;
+                    }
+
+                    if (Result.status === "waiting") {
+                        if (StopRequested) {
+                            break;
+                        }
+                        await WaitUntil(Date.now() + Result.seconds_until_next * 1000, function(Time) {
+                            //the window has started but its markets aren't tradable yet, so a countdown would be misleading
+                            if (Result.wait_reason === "markets_not_ready") {
+                                return "Waiting for Polymarket to open trading on the new window...";
+                            }
+                            return `Next ${Result.duration} window starts in ${Time}`;
+                        });
+                        RunStatus.textContent = "Agents are analyzing the new window...";
+                        continue;
+                    }
+
+                    //debug log
+                    console.log("Agent run completed: ", Result);
+
+                    if (Result.trade) {
+                        const Outcome = Result.execution && Result.execution.status === "submitted"
+                            ? `${Result.execution.mode} order placed`
+                            : `skipped (${Result.execution ? Result.execution.reason : "no execution"})`;
+                        LastText = `Trade: ${Result.trade.coin} ${Result.trade.direction}, ${Outcome}`;
+                    } else {
+                        LastText = "Analysis Completed. Final Stance: " + (Result.final_stance || "Undetermined");
+                    }
+                    RunStatus.textContent = LastText;
+
+                    //reload activity generated by the agents
+                    await LoadActivityFeed();
+                    await LoadPortfolioHistory(false);
+                    await LoadRecentActivity(false);
+
+                    NextStart = NextWindowStart(Result);
+
+                } catch (error){
+                    console.error("Agent run Failed: ", error);
+                    // Retrieve activity recorded before the failure
+                    await LoadActivityFeed();
+
+                    //a 4xx other than 409 or 429 won't fix itself (logged out, team disabled, cap reached)
+                    if (error.status >= 400 && error.status < 500 && error.status !== 409 && error.status !== 429) {
+                        LastText = `Stopped: ${error.message}`;
+                        RunStatus.textContent = LastText;
+                        return;
+                    }
+
+                    NextStart = NextWindowStart(null);
+                    if (NextStart === null) {
+                        LastText = `Stopped: ${error.message}`;
+                        RunStatus.textContent = LastText;
+                        return;
+                    }
+                    LastText = `Run failed: ${error.message}. Trying again`;
+                }
+
+                if (NextStart === null) {
+                    return;
+                }
+                if (StopRequested) {
+                    break;
+                }
+
+                await WaitUntil(NextStart, function(Time) {
+                    return `${LastText}. Next window in ${Time}`;
+                });
+            }
+        }
+
+        let LiveExecution = false;
+
         try {
 
-const TradingSettings = await apiRequest("/polymarket/key");
+            const TradingSettings = await apiRequest("/polymarket/key");
 
-let LiveExecution = false;
-
-if (TradingSettings.mode === "live") {
-    if (!TradingSettings.saved) {
-        RunStatus.textContent =
-            "Add your Polymarket API key in Settings first.";
-        return;
-    }
-
-    LiveExecution = window.confirm(
-        "Authorize this AI team to automatically place " +
-        "a real-money trade using your Polymarket account? " +
-        "You may lose money."
-    );
-
-    if (!LiveExecution) {
-        RunStatus.textContent = "Live execution cancelled.";
-        return;
-    }
-}
-
-function RunOwned() {
-    return apiRequest(`/agents/run-owned/${Team.id}`, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-            live_execution: LiveExecution
-        })
-    });
-}
-
-//count down on the card until the next crypto window opens
-function WaitForNextWindow(Result) {
-    return new Promise(function(Resolve) {
-        const EndTime = Date.now() + Result.seconds_until_next * 1000;
-        RunButton.textContent = "Waiting...";
-
-        const Timer = setInterval(ShowCountdown, 1000);
-        ShowCountdown();
-
-        function ShowCountdown() {
-            const Left = Math.max(0, Math.ceil((EndTime - Date.now()) / 1000));
-            const Seconds = String(Left % 60).padStart(2, "0");
-            //the window has started but its markets aren't tradable yet, so a countdown would be misleading
-            if (Result.wait_reason === "markets_not_ready") {
-                RunStatus.textContent = "Waiting for Polymarket to open trading on the new window...";
-            } else {
-                RunStatus.textContent = `Next ${Result.duration} window starts in ${Math.floor(Left / 60)}:${Seconds}`;
+            if (TradingSettings.mode === "live") {
+                if (!TradingSettings.saved) {
+                    RunStatus.textContent =
+                        "Add your Polymarket API key in Settings first.";
+                    return;
+                }
+                LiveExecution = true;
             }
 
-            if (Left === 0) {
-                clearInterval(Timer);
-                Resolve();
+            await RunLoop();
+
+            if (StopRequested) {
+                RunStatus.textContent = LastText ? LastText + ". Stopped." : "Stopped.";
             }
-        }
-    });
-}
-
-let Result = await RunOwned();
-
-while (Result.status === "waiting") {
-    await WaitForNextWindow(Result);
-    UpdateRunButton();
-    RunStatus.textContent = "Agents are analyzing the new window...";
-    Result = await RunOwned();
-}
-
-
-        //debug log
-        console.log("Agent run completed: ", Result);
-
-        if (Result.trade) {
-            const Outcome = Result.execution && Result.execution.status === "submitted"
-                ? `${Result.execution.mode} order placed`
-                : `skipped (${Result.execution ? Result.execution.reason : "no execution"})`;
-            RunStatus.textContent = `Trade: ${Result.trade.coin} ${Result.trade.direction}, ${Outcome}`;
-        } else {
-            RunStatus.textContent = "Analysis Completed. Final Stance: " + (Result.final_stance || "Undetermined");
-        }
-
-        //reload activity generated by the agents
-        await LoadActivityFeed();
-        await LoadPortfolioHistory(false);
-        await LoadRecentActivity(false);
-
 
         } catch (error){
             console.error("Agent run Failed: ", error);
 
             RunStatus.textContent = "Unable to complete Agent Run.";
-            // Retrieve activity recorded before the failure
-            await LoadActivityFeed();
 
         } finally {
             IsRunning = false;
+            StopRequested = false;
+            CancelWait = null;
             UpdateRunButton();
         }
     });
@@ -567,7 +642,7 @@ while (Result.status === "waiting") {
 
         //update both displayed values
         CapValue.textContent = CurrentCap;
-        TradeCap.textContent = "Daily Trade Cap: " + CurrentCap + " /50";
+        TradeCap.textContent = "Daily Trade Cap: " + CurrentCap + " /" + MAX_DAILY_CAP;
 
         //Disable buttons at the boundaries
         DecrementButton.disabled = CurrentCap <= 0;
