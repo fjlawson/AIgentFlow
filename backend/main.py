@@ -87,7 +87,7 @@ class CheckoutRequest(BaseModel):
 class UpdateTeamCapRequest(BaseModel):
     daily_trade_cap: int = Field(
         ge = 0,
-        le = 50, 
+        le = 200, 
         strict = True
     )
 

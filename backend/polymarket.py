@@ -587,7 +587,7 @@ def live_orders_today(user_id, team_id):
 
 
 def enforce_live_daily_cap(user_id, team_id, daily_cap):
-    if type(daily_cap) is not int or not 0 <= daily_cap <= 50:
+    if type(daily_cap) is not int or not 0 <= daily_cap <= 200:
         raise HTTPException(
             status_code=400,
             detail="Invalid daily trade cap"
@@ -606,7 +606,7 @@ def enforce_live_daily_cap(user_id, team_id, daily_cap):
         )
 
 def enforce_paper_daily_cap(user_id, team_id, daily_cap):
-    if type(daily_cap) is not int or not 0 <= daily_cap <= 50:
+    if type(daily_cap) is not int or not 0 <= daily_cap <= 200:
         raise HTTPException(
             status_code=400,
             detail="Invalid daily trade cap"
