@@ -25,6 +25,9 @@ AGENT_ORDER = [
 # how far into a window a crypto run may still start. Polymarket brings a new
 # window's order books online anywhere from 20 to 100 seconds after it opens
 START_GRACE_SECONDS = {"5m": 120, "15m": 300, "1h": 600}
+# waiting for the next hour could take up to 60 minutes, so hourly teams may
+# join the current window until 15 minutes are left
+JOIN_UNTIL_SECONDS = {"1h": 2700}
 # safety net in case the market jumped while the agents were deciding
 PRICE_MOVED_LIMIT = 0.15
 RETRY_SECONDS = 10
@@ -469,7 +472,9 @@ def run_team(
         details.market_slug = None
         timing = polymarket.window_timing(team_duration)
 
-        if timing["seconds_since_start"] > START_GRACE_SECONDS[team_duration]:
+        join_until = JOIN_UNTIL_SECONDS.get(team_duration, START_GRACE_SECONDS[team_duration])
+
+        if timing["seconds_since_start"] > join_until:
             return waiting_result(
                 timing["next_window_start"],
                 timing["seconds_until_next"]
@@ -670,6 +675,8 @@ def run_team(
                     else "paper" if details.paper_execution
                     else "read_only"
                 ),
+                # the dashboard loop needs the window length to know when to try again
+                "duration": team_duration,
                 "market_slug": None,
                 "market_snapshot": None,
                 "final_stance": "NO_TRADE",
