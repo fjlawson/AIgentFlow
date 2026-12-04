@@ -442,8 +442,11 @@ def get_market(slug):
     return markets[0]
 
 
-def current_yes_price(slug):
-    return float(public_get(f"/v1/markets/{slug}/bbo")["marketData"]["currentPx"]["value"])
+def current_yes_price(slug, creds=None):
+    path = f"/v1/markets/{slug}/bbo"
+    # the public bbo answers 404 for crypto up/down markets, the logged-in one works
+    data = signed_request(creds, "GET", path) if creds else public_get(path)
+    return float(data["marketData"]["currentPx"]["value"])
 
 
 # the book is quoted for YES, so NO levels are flipped to 1 - price. returned best price first
@@ -1172,6 +1175,7 @@ def last_fill_price(user_id, slug, outcome):
 def get_portfolio(user_id):
     mode = get_mode()
     owned = {}
+    creds = None
 
     if mode == "live":
         creds = find_credentials(user_id)
@@ -1190,10 +1194,10 @@ def get_portfolio(user_id):
     positions = []
     for (slug, outcome), quantity in owned.items():
         try:
-            yes_price = current_yes_price(slug)
+            yes_price = current_yes_price(slug, creds)
             price = yes_price if outcome == "yes" else round(1 - yes_price, 4)
         except HTTPException:
-            # new crypto windows 404 for about a minute, so one missing price shouldn't fail the whole portfolio
+            # a missing price (like a paper crypto market) shouldn't fail the whole portfolio
             price = last_fill_price(user_id, slug, outcome)
         positions.append({
             "slug": slug,
