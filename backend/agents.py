@@ -1,4 +1,5 @@
 import json
+import re
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, StrictBool
 from datetime import datetime, timezone
@@ -20,6 +21,11 @@ AGENT_ORDER = [
     "Validation Agent",
     "Decision & Execution Agent"
 ]
+
+# how far into a window a crypto run may still start. Polymarket brings a new
+# window's order books online anywhere from 20 to 100 seconds after it opens
+START_GRACE_SECONDS = {"5m": 120, "15m": 300}
+RETRY_SECONDS = 10
 
 
 class RunTeamRequest(BaseModel):
@@ -427,6 +433,32 @@ def run_team(
     # Get the user's ownership record ID
     user_team_id = owned.data[0]["id"]
 
+    def waiting_result(next_window_start, seconds_until_next, wait_reason="next_window"):
+        return {
+            "team_id": details.team_id,
+            "team_name": team_name,
+            "user_team_id": user_team_id,
+            "status": "waiting",
+            "wait_reason": wait_reason,
+            "duration": team_duration,
+            "next_window_start": next_window_start,
+            "seconds_until_next": seconds_until_next,
+            "final_stance": None,
+            "execution": None,
+            "agents": []
+        }
+
+    if team_duration:
+        # crypto teams pick their own coin from the board
+        details.market_slug = None
+        timing = polymarket.window_timing(team_duration)
+
+        if timing["seconds_since_start"] > START_GRACE_SECONDS[team_duration]:
+            return waiting_result(
+                timing["next_window_start"],
+                timing["seconds_until_next"]
+            )
+
     # Load the user's selected models
     settings = (
         db.table("user_agent_settings")
@@ -552,17 +584,17 @@ def run_team(
         or details.live_execution
         ) and not details.market_slug:
 
+        suitable_markets = []
+
         if team_duration:
-            candidates = polymarket.list_crypto_duration_markets(
-                team_duration
-            )
+            board = polymarket.crypto_board(team_duration)
+            suitable_markets = board["coins"]
+            candidates = []
         else:
             candidates = polymarket.list_markets(
                 category=team_category,
                 limit=50
             )
-
-        suitable_markets = []
 
         for market in candidates:
             if team_category and market.get("category") != team_category:
@@ -570,22 +602,6 @@ def run_team(
 
             if not market.get("slug"):
                 continue
-
-            # Avoid crypto markets approaching expiration
-            if team_duration:
-                try:
-                    window_end = datetime.fromisoformat(
-                        market["window_end"].replace("Z", "+00:00")
-                    )
-                except (KeyError, TypeError, ValueError, AttributeError):
-                    continue
-
-                remaining = (
-                    window_end - datetime.now(timezone.utc)
-                ).total_seconds()
-
-                if remaining < 120:
-                    continue
 
             # Check executable prices and liquidity
             book = polymarket.get_book(market["slug"])
@@ -610,6 +626,17 @@ def run_team(
             break
 
         if not suitable_markets:
+            # the new markets or their order books may not be online yet, so retry shortly
+            if team_duration:
+                latest = polymarket.window_timing(team_duration)
+
+                if latest["seconds_since_start"] <= START_GRACE_SECONDS[team_duration]:
+                    return waiting_result(
+                        latest["next_window_start"],
+                        RETRY_SECONDS,
+                        "markets_not_ready"
+                    )
+
             log_activity(
                 db,
                 user_team_id,
@@ -636,9 +663,10 @@ def run_team(
                 "agents": []
             }
 
-        details.market_slug = suitable_markets[0]["slug"]
+        if not team_duration:
+            details.market_slug = suitable_markets[0]["slug"]
 
-    if details.market_slug:
+    def load_market_snapshot():
         market = json.loads(execute_tool(
             "get_market",
             {"slug": details.market_slug}
@@ -677,9 +705,10 @@ def run_team(
                     detail="Unsupported cryptocurrency"
                 )
 
-            market_snapshot["asset_price_history"] = (
-                polymarket.get_asset_price_history(symbol)
-            )
+        return market_snapshot
+
+    if details.market_slug:
+        market_snapshot = load_market_snapshot()
 
         context = (
             "Analyze only the selected market below. "
@@ -696,34 +725,56 @@ def run_team(
         # All agents receive the same market snapshot
         tools = []
     final_stance = None
+    trade = None
 
     current_time = datetime.now(timezone.utc).isoformat()
 
-    context = (
-        f"Current UTC timestamp at analysis start: {current_time}.\n"
-        "Use this timestamp when evaluating market deadlines "
-        "and remaining time.\n"
-        "For Up or Down cryptocurrency markets, use window_end "
-        "as the prediction cutoff, not end_date.\n"
-        "Follow the official market description and settlement rules.\n"
-        "For Up or Down markets, evaluate the reference index "
-        "at the end of the prediction window, not whether it "
-        "crosses the target at any point during the window.\n"
-        "Contract prices represent market expectations, not "
-        "verified underlying cryptocurrency prices.\n"
-        "All order book bids and offers are quoted for YES.\n"
-        "Bids represent orders to buy YES contracts.\n"
-        "Offers represent orders to sell YES contracts.\n"
-        "Do not describe YES offers as NO offers.\n"
-        "Order book volume alone does not establish "
-        "underlying cryptocurrency price direction.\n"
-        "Evaluate YES and NO independently.\n"
-        "Do not treat missing evidence as evidence that an "
-        "event or price movement will not occur.\n"
-        "Do not assume the current underlying asset price "
-        "or recent price movements without verified data.\n\n"
-        + context
-    )
+    if team_duration:
+        history_seconds = 60 if team_duration == "5m" else 180
+
+        context = (
+            f"Current UTC time: {current_time}.\n"
+            "Each market settles UP if the coin's price at window_end "
+            "is at or above price_to_beat, otherwise DOWN.\n"
+            "On Polymarket these markets are labeled Yes and No: "
+            "YES means UP and NO means DOWN.\n"
+            "up_price and down_price are what one share of that side "
+            "costs now, it pays $1 if it wins.\n"
+            f"move_pct covers the last {history_seconds} seconds and "
+            "recent_closes are 5 second closes.\n"
+            "This data was pulled from Polymarket by code a moment ago. "
+            "It is verified, use it directly.\n\n"
+            + json.dumps(
+                {"window": timing, "coins": board["coins"]},
+                separators=(",", ":")
+            )
+        )
+    else:
+        context = (
+            f"Current UTC timestamp at analysis start: {current_time}.\n"
+            "Use this timestamp when evaluating market deadlines "
+            "and remaining time.\n"
+            "For Up or Down cryptocurrency markets, use window_end "
+            "as the prediction cutoff, not end_date.\n"
+            "Follow the official market description and settlement rules.\n"
+            "For Up or Down markets, evaluate the reference index "
+            "at the end of the prediction window, not whether it "
+            "crosses the target at any point during the window.\n"
+            "Contract prices represent market expectations, not "
+            "verified underlying cryptocurrency prices.\n"
+            "All order book bids and offers are quoted for YES.\n"
+            "Bids represent orders to buy YES contracts.\n"
+            "Offers represent orders to sell YES contracts.\n"
+            "Do not describe YES offers as NO offers.\n"
+            "Order book volume alone does not establish "
+            "underlying cryptocurrency price direction.\n"
+            "Evaluate YES and NO independently.\n"
+            "Do not treat missing evidence as evidence that an "
+            "event or price movement will not occur.\n"
+            "Do not assume the current underlying asset price "
+            "or recent price movements without verified data.\n\n"
+            + context
+        )
 
     log_activity(
         db,
@@ -746,15 +797,28 @@ def run_team(
 
             return result
 
-        prompt = (
-            f"{agent['system_prompt']}\n\n"
-            f"Team context:\n{context}\n\n"
-            "Use the available market research tools when needed. "
-            "Analyze the same market as the previous agents. "
-            "If market data is unavailable, clearly state that. "
-            "Do not execute any trades."
-        )
-        if agent["name"] == "Decision & Execution Agent":
+        if team_duration:
+            prompt = (
+                f"{agent['system_prompt']}\n\n"
+                f"Team context:\n{context}"
+            )
+        else:
+            prompt = (
+                f"{agent['system_prompt']}\n\n"
+                f"Team context:\n{context}\n\n"
+                "Use the available market research tools when needed. "
+                "Analyze the same market as the previous agents. "
+                "If market data is unavailable, clearly state that. "
+                "Do not execute any trades."
+            )
+        if team_duration and agent["name"] == "Decision & Execution Agent":
+            prompt += (
+                "\n\nEnd with exactly one line in this format and "
+                "nothing after it:\n"
+                "FINAL_TRADE: <COIN> <UP or DOWN>\n"
+                "Example: FINAL_TRADE: BTC UP"
+            )
+        elif agent["name"] == "Decision & Execution Agent":
             prompt += (
                 "\n\nExplain your reasoning, then end your "
                 "response with exactly one of these lines:\n"
@@ -768,9 +832,54 @@ def run_team(
             model=agent["model"],
             prompt=prompt,
             tools=tools,
-            run_tool=tracked_tool
+            run_tool=tracked_tool,
+            # crypto runs race the window clock, so thinking is set to low.
+            # Sonnet can't turn thinking off, and a small max_tokens gets used up by it
+            max_tokens=2000 if team_duration else None,
+            reasoning_effort="low" if team_duration else None
         )
-        if agent["name"] == "Decision & Execution Agent":
+        if team_duration and agent["name"] == "Decision & Execution Agent":
+            last_line = (response or "").strip().rsplit("\n", 1)[-1].strip()
+            match = re.match(
+                r"^FINAL_TRADE:\s*(BTC|ETH|SOL|XRP)\s+(UP|DOWN)$",
+                last_line,
+                re.IGNORECASE
+            )
+
+            if match and match.group(1).upper() in board["slugs"]:
+                trade = {
+                    "coin": match.group(1).upper(),
+                    "direction": match.group(2).upper()
+                }
+            else:
+                favorite = board["coins"][0]
+                trade = {
+                    "coin": favorite["coin"],
+                    "direction": (
+                        "UP" if favorite["up_price"] >= favorite["down_price"]
+                        else "DOWN"
+                    )
+                }
+                log_activity(
+                    db,
+                    user_team_id,
+                    "system",
+                    "Decision was unclear, followed the market favorite"
+                )
+
+            final_stance = "YES" if trade["direction"] == "UP" else "NO"
+            details.market_slug = board["slugs"][trade["coin"]]
+
+            # fetched directly, the tool wrappers look the market up again on every call
+            # and the extra calls were tripping Polymarket's rate limit
+            try:
+                market_snapshot = {
+                    "market": polymarket_tools.market_details(details.market_slug),
+                    "order_book": polymarket.get_book(details.market_slug)
+                }
+            except HTTPException:
+                market_snapshot = None
+        elif agent["name"] == "Decision & Execution Agent":
             last_line = (response or "").strip().rsplit("\n", 1)[-1].strip()
 
             valid_stances = {
@@ -800,6 +909,37 @@ def run_team(
         )
 
     execution = None
+
+    # the chosen coin's market couldn't be loaded, so there is nothing safe to trade
+    if team_duration and market_snapshot is None:
+        execution = {
+            "status": "skipped",
+            "mode": "live" if details.live_execution else "paper",
+            "reason": "MARKET_UNAVAILABLE"
+        }
+        log_activity(
+            db,
+            user_team_id,
+            "system",
+            f"{execution['mode'].capitalize()} "
+            f"execution skipped: {execution['reason']}"
+        )
+        return {
+            "team_id": details.team_id,
+            "team_name": team_name,
+            "user_team_id": user_team_id,
+            "mode": (
+                "live" if details.live_execution
+                else "paper" if details.paper_execution
+                else "read_only"
+            ),
+            "market_slug": details.market_slug,
+            "market_snapshot": None,
+            "final_stance": final_stance,
+            "execution": execution,
+            "trade": trade,
+            "agents": results
+        }
     
     # Verify the prediction window has not expired
     if team_duration and market_snapshot:
@@ -989,12 +1129,16 @@ def run_team(
                 f"{execution.get('mode', 'paper').capitalize()} "
                 f"execution skipped: {execution.get('reason', 'UNKNOWN')}"
             )
+    if trade:
+        summary = f"Trade: {trade['coin']} {trade['direction']}"
+    else:
+        summary = f"Final stance: {final_stance or 'INVALID'}"
+
     log_activity(
         db,
         user_team_id,
         "completed",
-        f"{team_name} finished. Final stance: "
-        f"{final_stance or 'INVALID'}"
+        f"{team_name} finished. {summary}"
     )
     return {
         "team_id": details.team_id,
@@ -1009,6 +1153,7 @@ def run_team(
         "market_snapshot": market_snapshot,
         "final_stance": final_stance,
         "execution": execution,
+        **({"trade": trade} if trade else {}),
         "agents": results
     }
 

@@ -97,7 +97,8 @@ def send_chat(key, body):
     return data["choices"][0]["message"]
 
 
-def ask_model(user_id, model, prompt, tools=None, run_tool=None, max_steps=8):
+def ask_model(user_id, model, prompt, tools=None, run_tool=None, max_steps=8, max_tokens=None,
+              reasoning_effort=None):
     encrypted_key = find_saved_key(user_id)
     if not encrypted_key:
         raise HTTPException(status_code=400, detail="Add your OpenRouter key in Settings first")
@@ -107,12 +108,19 @@ def ask_model(user_id, model, prompt, tools=None, run_tool=None, max_steps=8):
     except InvalidToken:
         raise HTTPException(status_code=400, detail="Your saved key can't be read. Please save it again")
 
+    options = {}
+    if max_tokens:
+        # thinking tokens count toward this too, so leave room for the answer
+        options["max_tokens"] = max_tokens
+    if reasoning_effort:
+        options["reasoning"] = {"effort": reasoning_effort}
+
     messages = [{"role": "user", "content": prompt}]
     if not tools:
-        return send_chat(key, {"model": model, "messages": messages})["content"]
+        return send_chat(key, {"model": model, "messages": messages, **options})["content"]
 
     for _ in range(max_steps):
-        reply = send_chat(key, {"model": model, "messages": messages, "tools": tools})
+        reply = send_chat(key, {"model": model, "messages": messages, "tools": tools, **options})
         if not reply.get("tool_calls"):
             return reply["content"]
 

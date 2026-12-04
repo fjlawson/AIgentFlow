@@ -21,6 +21,10 @@ API_URL = "https://api.polymarket.us"
 # hard cap on one order, checked in code so the AI can't talk its way past it
 MAX_TRADE_DOLLARS = 10
 
+# crypto up/down teams always trade this much per run
+CRYPTO_TRADE_DOLLARS = 5
+WINDOW_SECONDS = {"5m": 300, "15m": 900}
+
 
 class SaveKeyRequest(BaseModel):
     key_id: str
@@ -37,10 +41,16 @@ def get_paper_cash():
 
 # public market data, no key needed
 def public_get(path, params=None):
-    try:
-        response = httpx.get(f"{GATEWAY_URL}{path}", params=params, timeout=15)
-    except httpx.RequestError:
-        raise HTTPException(status_code=502, detail="Couldn't reach Polymarket")
+    # a crypto run makes a burst of calls, so a rate limit gets a short wait and a retry before giving up
+    for wait in (1, 2, None):
+        try:
+            response = httpx.get(f"{GATEWAY_URL}{path}", params=params, timeout=15)
+        except httpx.RequestError:
+            raise HTTPException(status_code=502, detail="Couldn't reach Polymarket")
+
+        if response.status_code != 429 or wait is None:
+            break
+        time.sleep(wait)
 
     if response.status_code == 429:
         raise HTTPException(status_code=502, detail="Polymarket is rate limiting us, try again shortly")
@@ -170,7 +180,8 @@ def list_markets(category=None, limit=20, offset=0):
             "window_start": (market.get("assetPriceTerms") or {}).get("windowStart"),
             "window_end": (market.get("assetPriceTerms") or {}).get("windowEnd"),
             "price_to_beat": (market.get("assetPriceTerms") or {}).get("priceToBeat"),
-            "index_symbol": (market.get("assetPriceTerms") or {}).get("indexSymbol")
+            "index_symbol": (market.get("assetPriceTerms") or {}).get("indexSymbol"),
+            "asset_symbol": ((market.get("assetPriceTerms") or {}).get("asset") or {}).get("symbol")
         })
     return markets
 
@@ -266,6 +277,25 @@ def get_asset_price_history(symbol, seconds=60):
         "series": data.get("series", [])
     }
 
+# windows start on exact multiples of their length in UTC epoch seconds
+def window_timing(duration, now=None):
+    length = WINDOW_SECONDS[duration]
+    now = now or datetime.now(timezone.utc)
+    start = int(now.timestamp()) // length * length
+
+    def to_iso(seconds):
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+
+    return {
+        "duration": duration,
+        "window_start": to_iso(start),
+        "window_end": to_iso(start + length),
+        "next_window_start": to_iso(start + length),
+        "seconds_since_start": int(now.timestamp()) - start,
+        "seconds_until_next": start + length - int(now.timestamp())
+    }
+
+
 def fetch_book(slug):
     book = public_get(f"/v1/markets/{slug}/book")["marketData"]
     return {
@@ -284,6 +314,84 @@ def fetch_book(slug):
 def get_book(slug, depth=5):
     book = fetch_book(slug)
     return {"slug": slug, "bids": book["bids"][:depth], "offers": book["offers"][:depth]}
+
+
+COIN_SLUG_PREFIXES = {"btc": "cpc-btc", "eth": "cpceth-eth", "sol": "cpcsol-sol", "xrp": "cpcxrp-xrp"}
+
+
+# up/down slugs are named after their window start, like cpc-btc-updown-5m-2026-12-04-0200z,
+# so looking them up by name is 4 small calls instead of paging through every crypto market
+def current_crypto_market(symbol, duration):
+    start = datetime.fromisoformat(window_timing(duration)["window_start"])
+    slug = f"{COIN_SLUG_PREFIXES[symbol]}-updown-{duration}-{start:%Y-%m-%d-%H%M}z"
+
+    try:
+        market = get_market(slug)
+    except HTTPException:
+        return None
+
+    if market["status"] != "MARKET_STATUS_OPEN":
+        return None
+
+    terms = market.get("assetPriceTerms") or {}
+    return {
+        "slug": slug,
+        "price_to_beat": terms.get("priceToBeat"),
+        "window_end": terms.get("windowEnd"),
+        "minimum_quantity": market.get("minimumTradeQty")
+    }
+
+
+# one pass over the coins in the current window, so the agents get verified numbers instead of fetching them
+def crypto_board(duration):
+    history_seconds = 60 if duration == "5m" else 180
+
+    coins = []
+    slugs = {}
+    for symbol in ("btc", "eth", "sol", "xrp"):
+        market = current_crypto_market(symbol, duration)
+        # price_to_beat can be missing for a moment right at the window start
+        if not market or not market.get("price_to_beat"):
+            continue
+
+        # a brand new market is listed a few seconds before its book loads
+        try:
+            book = get_book(market["slug"])
+        except HTTPException:
+            continue
+
+        snapshot = {"market": market, "order_book": book}
+        up = get_paper_order_parameters(snapshot, "YES")
+        down = get_paper_order_parameters(snapshot, "NO")
+        if not up or not down:
+            continue
+
+        try:
+            history = get_asset_price_history(symbol, seconds=history_seconds)
+        except HTTPException:
+            continue
+
+        candles = sorted(history["series"][0]["candles"], key=lambda c: c["timestamp"])
+        closes = [float(c["close"]) for c in candles]
+        price_to_beat = float(market["price_to_beat"]["value"])
+        latest = closes[-1]
+        window_end = datetime.fromisoformat(market["window_end"].replace("Z", "+00:00"))
+
+        coins.append({
+            "coin": symbol.upper(),
+            "seconds_left": int((window_end - datetime.now(timezone.utc)).total_seconds()),
+            "price_to_beat": price_to_beat,
+            "latest_price": latest,
+            "gap_usd": round(latest - price_to_beat, 2),
+            "gap_pct": round((latest - price_to_beat) / price_to_beat * 100, 4),
+            "move_pct": round((closes[-1] - closes[0]) / closes[0] * 100, 4),
+            "up_price": book_levels(book, "yes", buying=True)[0][0],
+            "down_price": book_levels(book, "no", buying=True)[0][0],
+            "recent_closes": closes[-12:]
+        })
+        slugs[symbol.upper()] = market["slug"]
+
+    return {"coins": coins, "slugs": slugs}
 
 
 def market_snapshot(category=None, limit=10):
@@ -343,22 +451,32 @@ def get_paper_order_parameters(market_snapshot, final_stance):
     if not levels:
         return None
 
-    price, available_quantity = levels[0]
+    price = levels[0][0]
 
     if not 0.01 <= price <= 0.99:
         return None
 
-    # Use one simulated contract during initial testing
-    quantity = 1
+    # 2 cents of room so a book that moves a little still fills
+    limit = round(min(price + 0.02, 0.99), 2)
 
     minimum = market.get("minimum_quantity") or 1
 
-    if quantity < minimum or quantity > available_quantity:
+    # round down so the order never costs more than the dollar amount
+    if minimum >= 1:
+        quantity = math.floor(CRYPTO_TRADE_DOLLARS / limit)
+    else:
+        quantity = math.floor(CRYPTO_TRADE_DOLLARS / limit * 100 + 1e-9) / 100
+
+    if quantity < minimum:
+        return None
+
+    filled, _ = walk_book(levels, quantity, limit, buying=True)
+    if filled < quantity:
         return None
 
     return {
         "quantity": quantity,
-        "limit_price": price
+        "limit_price": limit
     }
 
 def walk_book(levels, quantity, limit, buying):
