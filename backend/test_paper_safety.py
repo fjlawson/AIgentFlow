@@ -66,6 +66,7 @@ class TestPaperSafety(unittest.TestCase):
             patch.object(polymarket, "get_market", return_value=market),
             patch.object(polymarket, "has_stake", return_value=False),
             patch.object(polymarket, "fetch_book", return_value=book),
+            patch.object(polymarket, "market_data_creds", return_value=None),
             patch.object(polymarket, "get_admin_client") as db,
             patch.object(polymarket, "paper_available_cash", return_value=50.0),
             patch.object(polymarket, "signed_request") as signed

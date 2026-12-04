@@ -88,6 +88,20 @@ def find_credentials(user_id):
     )
 
 
+# only for reading prices, orders always use the user's own key
+def market_data_creds(user_id):
+    try:
+        return find_credentials(user_id)
+    except HTTPException:
+        pass
+
+    key_id = os.getenv("POLYMARKET_KEY_ID")
+    secret_key = os.getenv("POLYMARKET_SECRET_KEY")
+    if key_id and secret_key:
+        return {"key_id": key_id, "secret_key": secret_key}
+    return None
+
+
 def require_live_agent_authorization(user_id, confirmed):
     if confirmed is not True:
         raise HTTPException(
@@ -123,12 +137,18 @@ def signed_request(creds, method, path, params=None, body=None):
         "X-PM-Signature": base64.b64encode(signature).decode()
     }
 
-    try:
-        response = httpx.request(
-            method, f"{API_URL}{path}", headers=headers, params=params, json=body, timeout=15
-        )
-    except httpx.RequestError:
-        raise HTTPException(status_code=502, detail="Couldn't reach Polymarket")
+    # only reads are retried, repeating a POST could place an order twice
+    for wait in ((1, 2, None) if method == "GET" else (None,)):
+        try:
+            response = httpx.request(
+                method, f"{API_URL}{path}", headers=headers, params=params, json=body, timeout=15
+            )
+        except httpx.RequestError:
+            raise HTTPException(status_code=502, detail="Couldn't reach Polymarket")
+
+        if response.status_code != 429 or wait is None:
+            break
+        time.sleep(wait)
 
     # a bad Polymarket key isn't the user's login failing, so it can't be a 401 from us
     if response.status_code == 401:
@@ -296,8 +316,10 @@ def window_timing(duration, now=None):
     }
 
 
-def fetch_book(slug):
-    book = public_get(f"/v1/markets/{slug}/book")["marketData"]
+def fetch_book(slug, creds=None):
+    path = f"/v1/markets/{slug}/book"
+    # the public gateway is cached and lags, worst early in a window
+    book = (signed_request(creds, "GET", path) if creds else public_get(path))["marketData"]
     return {
         "slug": slug,
         "bids": sorted(
@@ -311,8 +333,8 @@ def fetch_book(slug):
     }
 
 
-def get_book(slug, depth=5):
-    book = fetch_book(slug)
+def get_book(slug, depth=5, creds=None):
+    book = fetch_book(slug, creds)
     return {"slug": slug, "bids": book["bids"][:depth], "offers": book["offers"][:depth]}
 
 
@@ -343,7 +365,7 @@ def current_crypto_market(symbol, duration):
 
 
 # one pass over the coins in the current window, so the agents get verified numbers instead of fetching them
-def crypto_board(duration):
+def crypto_board(duration, creds=None):
     history_seconds = 60 if duration == "5m" else 180
 
     coins = []
@@ -356,7 +378,7 @@ def crypto_board(duration):
 
         # a brand new market is listed a few seconds before its book loads
         try:
-            book = get_book(market["slug"])
+            book = get_book(market["slug"], creds=creds)
         except HTTPException:
             continue
 
@@ -868,7 +890,7 @@ def place_order(
         except HTTPException:
             pass
     else:
-        levels = book_levels(fetch_book(slug), outcome, True)
+        levels = book_levels(fetch_book(slug, market_data_creds(user_id)), outcome, True)
         filled, avg = walk_book(levels, quantity, price, True)
         row["filled_quantity"] = filled
         row["avg_fill_price"] = avg
