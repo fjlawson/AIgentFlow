@@ -19,6 +19,9 @@ create table public.polymarket_orders (
 
 create index polymarket_orders_user_status on public.polymarket_orders (user_id, status);
 
+-- won or lost, filled in once the market resolves
+alter table public.polymarket_orders add column result text check (result in ('won', 'lost'));
+
 create table public.portfolio_snapshots (
     id bigint generated always as identity primary key,
     user_id uuid not null references auth.users (id) on delete cascade,
