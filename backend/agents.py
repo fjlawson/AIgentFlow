@@ -24,7 +24,7 @@ AGENT_ORDER = [
 
 # how far into a window a crypto run may still start. Polymarket brings a new
 # window's order books online anywhere from 20 to 100 seconds after it opens
-START_GRACE_SECONDS = {"5m": 120, "15m": 300}
+START_GRACE_SECONDS = {"5m": 120, "15m": 300, "1h": 600}
 # safety net in case the market jumped while the agents were deciding
 PRICE_MOVED_LIMIT = 0.15
 RETRY_SECONDS = 10
@@ -124,7 +124,8 @@ def execute_live_decision(
     final_stance,
     team_duration,
     confirmed,
-    creds=None
+    creds=None,
+    category="crypto"
 ):
     if final_stance not in ("YES", "NO"):
         return {
@@ -168,14 +169,15 @@ def execute_live_decision(
             or market_snapshot["market"].get("horizon")
         )
 
-        if duration in ("5m", "15m"):
+        if duration in polymarket.WINDOW_SECONDS:
             reason = validate_crypto_paper_order(
                 market_slug,
                 duration,
                 final_stance,
                 quantity,
                 limit_price,
-                creds
+                creds,
+                category
             )
 
             if reason:
@@ -274,7 +276,7 @@ def execute_paper_decision(
 
 def validate_crypto_paper_order(
     market_slug, team_duration, final_stance,
-    quantity, limit_price, creds=None
+    quantity, limit_price, creds=None, category="crypto"
 ):
     fresh_market = polymarket.get_market(market_slug)
 
@@ -284,7 +286,7 @@ def validate_crypto_paper_order(
     terms = fresh_market.get("assetPriceTerms") or {}
 
     if (
-        fresh_market.get("category") != "crypto"
+        fresh_market.get("category") != category
         or terms.get("horizon") != team_duration
     ):
         return "MARKET_MISMATCH"
@@ -390,6 +392,8 @@ def run_team(
         "Macro Betting Team": "macro",
         "Crypto 5-Minute Team": "crypto",
         "Crypto 15-Minute Team": "crypto",
+        "Commodities 15-Minute Team": "finance",
+        "Commodities 1-Hour Team": "finance",
         "Politics Betting Team": "politics",
         "Finance Betting Team": "finance",
         "Culture Betting Team": "culture",
@@ -398,11 +402,19 @@ def run_team(
 
     TEAM_DURATIONS = {
         "Crypto 5-Minute Team": "5m",
-        "Crypto 15-Minute Team": "15m"
+        "Crypto 15-Minute Team": "15m",
+        "Commodities 15-Minute Team": "15m",
+        "Commodities 1-Hour Team": "1h"
+    }
+
+    TEAM_ASSETS = {
+        "Commodities 15-Minute Team": ("gold", "silver", "wti"),
+        "Commodities 1-Hour Team": ("gold", "silver", "wti")
     }
 
     team_category = TEAM_CATEGORIES.get(team_name)
     team_duration = TEAM_DURATIONS.get(team_name)
+    team_assets = TEAM_ASSETS.get(team_name, ("btc", "eth", "sol", "xrp"))
 
     # Verify that the logged-in user owns the team
     owned = (
@@ -592,7 +604,7 @@ def run_team(
         suitable_markets = []
 
         if team_duration:
-            board = polymarket.crypto_board(team_duration, creds)
+            board = polymarket.crypto_board(team_duration, creds, team_assets)
             suitable_markets = board["coins"]
             candidates = []
         else:
@@ -704,7 +716,7 @@ def run_team(
         if team_duration:
             symbol = market.get("asset_symbol")
 
-            if symbol not in ("btc", "eth", "sol", "xrp"):
+            if symbol not in team_assets:
                 raise HTTPException(
                     status_code=400,
                     detail="Unsupported cryptocurrency"
@@ -736,7 +748,7 @@ def run_team(
     current_time = datetime.now(timezone.utc).isoformat()
 
     if team_duration:
-        history_seconds = 60 if team_duration == "5m" else 180
+        history_seconds = polymarket.HISTORY_SECONDS[team_duration]
 
         context = (
             f"Current UTC time: {current_time}.\n"
@@ -818,11 +830,12 @@ def run_team(
                 "Do not execute any trades."
             )
         if team_duration and agent["name"] == "Decision & Execution Agent":
+            example_coin = board["coins"][0]["coin"] if board["coins"] else "BTC"
             prompt += (
                 "\n\nEnd with exactly one line in this format and "
                 "nothing after it:\n"
                 "FINAL_TRADE: <COIN> <UP or DOWN>\n"
-                "Example: FINAL_TRADE: BTC UP"
+                f"Example: FINAL_TRADE: {example_coin} UP"
             )
         elif agent["name"] == "Decision & Execution Agent":
             prompt += (
@@ -847,7 +860,7 @@ def run_team(
         if team_duration and agent["name"] == "Decision & Execution Agent":
             last_line = (response or "").strip().rsplit("\n", 1)[-1].strip()
             match = re.match(
-                r"^FINAL_TRADE:\s*(BTC|ETH|SOL|XRP)\s+(UP|DOWN)$",
+                r"^FINAL_TRADE:\s*([A-Za-z]+)\s+(UP|DOWN)$",
                 last_line,
                 re.IGNORECASE
             )
@@ -1047,7 +1060,7 @@ def run_team(
             terms = fresh_market.get("assetPriceTerms") or {}
 
             if (
-                fresh_market.get("category") != "crypto"
+                fresh_market.get("category") != team_category
                 or terms.get("horizon") != team_duration
             ):
                 raise HTTPException(
@@ -1115,7 +1128,8 @@ def run_team(
                 final_stance=final_stance,
                 quantity=quantity,
                 limit_price=limit_price,
-                creds=creds
+                creds=creds,
+                category=team_category
             )
 
         if skip_reason:
@@ -1144,7 +1158,8 @@ def run_team(
             final_stance=final_stance,
             team_duration=team_duration,
             confirmed=details.live_execution,
-            creds=creds
+            creds=creds,
+            category=team_category
         )
     if execution is not None:
         if execution["status"] == "submitted":

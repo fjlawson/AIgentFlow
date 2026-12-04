@@ -23,7 +23,9 @@ MAX_TRADE_DOLLARS = 10
 
 # crypto up/down teams always trade this much per run
 CRYPTO_TRADE_DOLLARS = 5
-WINDOW_SECONDS = {"5m": 300, "15m": 900}
+WINDOW_SECONDS = {"5m": 300, "15m": 900, "1h": 3600}
+# how far back the board looks for the price move, longer windows get a longer look
+HISTORY_SECONDS = {"5m": 60, "15m": 180, "1h": 600}
 
 
 class SaveKeyRequest(BaseModel):
@@ -252,14 +254,27 @@ def list_crypto_duration_markets(duration):
             return matches
 
     return []
+
+
+PRICE_HISTORY_ASSETS = {
+    "btc": "crypto:btc",
+    "eth": "crypto:eth",
+    "sol": "crypto:sol",
+    "xrp": "crypto:xrp",
+    "gold": "commodity:gold",
+    "silver": "commodity:silver",
+    "wti": "commodity:wti"
+}
+
+
 def get_asset_price_history(symbol, seconds=60):
-    if symbol not in ("btc", "eth", "sol", "xrp"):
+    if symbol not in PRICE_HISTORY_ASSETS:
         raise ValueError("Unsupported cryptocurrency")
 
     data = public_get(
         "/v1/asset-prices/history",
         {
-            "assets": f"crypto:{symbol}",
+            "assets": PRICE_HISTORY_ASSETS[symbol],
             "from": int(time.time()) - seconds,
             "to": 0,
             "bucket": "ASSET_PRICE_BUCKET_5S"
@@ -338,7 +353,15 @@ def get_book(slug, depth=5, creds=None):
     return {"slug": slug, "bids": book["bids"][:depth], "offers": book["offers"][:depth]}
 
 
-COIN_SLUG_PREFIXES = {"btc": "cpc-btc", "eth": "cpceth-eth", "sol": "cpcsol-sol", "xrp": "cpcxrp-xrp"}
+COIN_SLUG_PREFIXES = {
+    "btc": "cpc-btc",
+    "eth": "cpceth-eth",
+    "sol": "cpcsol-sol",
+    "xrp": "cpcxrp-xrp",
+    "gold": "cpausp-gold",
+    "silver": "cpagsp-silver",
+    "wti": "cpwtif-wti"
+}
 
 
 # up/down slugs are named after their window start, like cpc-btc-updown-5m-2026-12-04-0200z,
@@ -365,12 +388,12 @@ def current_crypto_market(symbol, duration):
 
 
 # one pass over the coins in the current window, so the agents get verified numbers instead of fetching them
-def crypto_board(duration, creds=None):
-    history_seconds = 60 if duration == "5m" else 180
+def crypto_board(duration, creds=None, symbols=("btc", "eth", "sol", "xrp")):
+    history_seconds = HISTORY_SECONDS[duration]
 
     coins = []
     slugs = {}
-    for symbol in ("btc", "eth", "sol", "xrp"):
+    for symbol in symbols:
         market = current_crypto_market(symbol, duration)
         # price_to_beat can be missing for a moment right at the window start
         if not market or not market.get("price_to_beat"):

@@ -526,7 +526,7 @@ function CreateOwnedTeamCard(Team){
                     const Result = await RunOwned();
 
                     if (Result.duration) {
-                        WindowSeconds = Result.duration === "15m" ? 900 : 300;
+                        WindowSeconds = { "5m": 300, "15m": 900, "1h": 3600 }[Result.duration] || null;
                     }
 
                     if (Result.status === "waiting") {
