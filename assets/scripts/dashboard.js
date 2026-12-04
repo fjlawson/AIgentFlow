@@ -50,6 +50,7 @@ const FEED_REFRESH_MS = 10000;  //activity feed refreshes every 10 seconds
 let FeedRefreshTimer= null;
 let FeedRefreshInProgress = false;
 const PORTFOLIO_REFRESH_MS = 60000;  //portfolio snapshot saved every minute
+let CurrentMode = "paper";      //paper or live, set when the portfolio loads
 let PortfolioRefreshTimer = null;
 
 
@@ -124,6 +125,26 @@ function StartPortfolioRefresh() {
 
 
 
+//crypto slugs look like cpceth-eth-updown-5m-2026-12-04-0300z, shown as "ETH Up/Down 5m"
+function MarketName(Slug) {
+    const Parts = Slug.split("-");
+    if (Parts.length > 3 && Parts[2] === "updown") {
+        return Parts[1].toUpperCase() + " Up/Down " + Parts[3];
+    }
+    return Slug;
+}
+
+//on up/down markets yes means Up and no means Down
+function SideName(Order) {
+    if (!Order.outcome) {
+        return "—";
+    }
+    if (Order.market_slug && Order.market_slug.includes("-updown-")) {
+        return Order.outcome === "yes" ? "Up" : "Down";
+    }
+    return Order.outcome;
+}
+
 //function to load recent activity
 async function LoadRecentActivity() {
 
@@ -136,7 +157,7 @@ async function LoadRecentActivity() {
     try {
 
         const Orders = await apiRequest(
-            "/activity/recent?mode=paper"
+            "/activity/recent?mode=" + CurrentMode
         );
 
         console.log("Recent activity:", Orders);
@@ -146,7 +167,7 @@ async function LoadRecentActivity() {
 
             ActivityEmpty.hidden = false;
             ActivityEmpty.textContent =
-                "No paper trades yet.";
+                "No " + CurrentMode + " trades yet.";
 
             return;
         }
@@ -162,12 +183,11 @@ async function LoadRecentActivity() {
             // Market identifier
             const MarketCell = document.createElement("td");
             MarketCell.textContent =
-                Order.market_slug || "Unknown Market";
+                Order.market_slug ? MarketName(Order.market_slug) : "Unknown Market";
 
             // Selected outcome (YES/NO, etc.)
             const SideCell = document.createElement("td");
-            SideCell.textContent =
-                Order.outcome || "—";
+            SideCell.textContent = SideName(Order);
 
             // Order quantity
             const SizeCell = document.createElement("td");
@@ -185,8 +205,9 @@ async function LoadRecentActivity() {
             const DateCell = document.createElement("td");
             DateCell.textContent = Order.created_at
             ? new Date(Order.created_at).toLocaleString() : "--";
+            //won or lost once the market finishes, otherwise the order status
             ResultCell.textContent =
-                Order.status || "Unknown";
+                Order.result || Order.status || "Unknown";
 
             // Add cells to row
             Row.append(
@@ -657,6 +678,8 @@ async function LoadPortfolioHistory(ShowLoading = true) {
         const ModeLabel = document.querySelector(
             ".portfolio-card__mode"
         );
+
+        CurrentMode = Portfolio.mode;
 
         if (ModeLabel) {
             ModeLabel.textContent =

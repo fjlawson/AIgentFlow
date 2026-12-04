@@ -865,7 +865,7 @@ def get_recent_activity(
         db.table("polymarket_orders")
         .select(
             "id, market_slug, outcome, quantity, "
-            "filled_quantity, status, created_at"
+            "filled_quantity, status, result, created_at"
         )
         .eq("user_id", user.id)
         .eq("mode", mode)

@@ -999,6 +999,96 @@ def close_position(user_id, slug):
     return saved
 
 
+def market_name(slug):
+    # crypto slugs look like cpceth-eth-updown-5m-2026-12-04-0300z
+    parts = slug.split("-")
+    if len(parts) > 3 and parts[2] == "updown":
+        return f"{parts[1].upper()} Up/Down {parts[3]}"
+    return slug
+
+
+def log_settlement(db, user_id, team_id, message):
+    # the feed is keyed by the user's team row, which is matched by name
+    team = db.table("teams").select("name").eq("id", team_id).execute().data
+    if not team:
+        return
+    owned = (
+        db.table("user_teams").select("id")
+        .eq("user_id", user_id).eq("team_name", team[0]["name"]).eq("owned", True)
+        .execute().data
+    )
+    if owned:
+        db.table("agent_activity").insert({
+            "user_team_id": owned[0]["id"],
+            "event_type": "trade",
+            "message": message
+        }).execute()
+
+
+def settle_finished_positions(user_id):
+    db = get_admin_client()
+    mode = get_mode()
+    rows = (
+        db.table("polymarket_orders")
+        .select("id, team_id, market_slug, outcome, filled_quantity, avg_fill_price")
+        .eq("user_id", user_id)
+        .eq("mode", mode)
+        .is_("result", "null")
+        .gt("filled_quantity", 0)
+        .execute()
+    ).data
+
+    groups = {}
+    for row in rows:
+        groups.setdefault((row["market_slug"], row["outcome"]), []).append(row)
+
+    open_paper = paper_positions(user_id)[0] if mode == "paper" else {}
+    settled = []
+    for (slug, outcome), orders in groups.items():
+        try:
+            market = get_market(slug)
+        except HTTPException:
+            continue
+        if market["status"] != "MARKET_STATUS_RESOLVED":
+            continue
+
+        # outcomePrices is ["yes payout", "no payout"], 1 for the winner and 0 for the loser
+        yes_payout = float(json.loads(market["outcomePrices"])[0])
+        payout = yes_payout if outcome == "yes" else 1 - yes_payout
+        result = "won" if payout > 0.5 else "lost"
+        quantity = sum(o["filled_quantity"] for o in orders)
+        profit = sum(o["filled_quantity"] * (payout - (o["avg_fill_price"] or 0)) for o in orders)
+
+        # polymarket pays out live wins itself, so only paper needs the cash put back
+        still_open = open_paper.get((slug, outcome), 0)
+        if mode == "paper" and still_open > 0:
+            db.table("polymarket_orders").insert({
+                "user_id": user_id,
+                "team_id": orders[0]["team_id"],
+                "mode": "paper",
+                "market_slug": slug,
+                "outcome": outcome,
+                "quantity": -still_open,
+                "limit_price": payout,
+                "filled_quantity": -still_open,
+                "avg_fill_price": payout,
+                "status": "filled",
+                "result": result,
+                "expires_at": datetime.now(timezone.utc).isoformat()
+            }).execute()
+
+        db.table("polymarket_orders").update({"result": result}).in_("id", [o["id"] for o in orders]).execute()
+
+        side = ("Up" if outcome == "yes" else "Down") if "-updown-" in slug else outcome.upper()
+        sign = "+" if profit >= 0 else "-"
+        message = f"{market_name(slug)} {side} {result}: {sign}${abs(profit):.2f}"
+        if orders[0]["team_id"]:
+            log_settlement(db, user_id, orders[0]["team_id"], message)
+        settled.append({"market_slug": slug, "outcome": outcome, "quantity": quantity, "result": result, "profit": round(profit, 4)})
+
+    return settled
+
+
 def live_positions(creds):
     found = {}
     cursor = None
@@ -1200,4 +1290,9 @@ def portfolio_history(days: int = 30, user_id=Depends(get_user_id)):
 @router.post("/orders/sync")
 def sync(user_id=Depends(get_user_id)):
     sync_orders(user_id)
+    # the dashboard calls this every minute, so a settle problem shouldn't stop the snapshot
+    try:
+        settle_finished_positions(user_id)
+    except Exception as error:
+        print("Settling positions failed:", type(error).__name__, error)
     return snapshot_portfolio(user_id)
