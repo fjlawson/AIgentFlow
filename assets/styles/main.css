@@ -22,12 +22,12 @@ AIGentFlow CSS
   --mint-tint: #eaf6ef;           /* faint green for settings bands and row hovers */
   --green-glow: rgba(5, 84, 48, .15);   /* shadow color so shadows lean green instead of grey */
   --green-line: rgba(5, 84, 48, .12);   /* faint card borders and row dividers */
-  --team-1: #0a8a4b;  /* team colors for card strips and feed squares */
-  --team-2: #2e6f8e;
-  --team-3: #c98a1b;
-  --team-4: #6b4fa3;
-  --team-5: #d0614a;
-  --team-6: #1d8a8a;
+  --team-1: #2e6f8e;  /* team colors for card strips and feed squares, kept away from the greens so they stand out */
+  --team-2: #c98a1b;
+  --team-3: #6b4fa3;
+  --team-4: #d0614a;
+  --team-5: #b04a7a;
+  --team-6: #0a8a4b;
   
   --text-light: #ffffff;
   --text-muted-light: #b9cfc4;

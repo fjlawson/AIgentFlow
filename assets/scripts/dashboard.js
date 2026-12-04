@@ -55,12 +55,14 @@ let PortfolioRefreshTimer = null;
 const MAX_DAILY_CAP = 200;     //most trades a team can be allowed per day
 const TEAM_COLORS = ["--team-1", "--team-2", "--team-3", "--team-4", "--team-5", "--team-6"];
 
-//picks a color from the team name so the card and its feed messages always match
+//colors go out in the order teams are listed, so the first six teams never share one
 function TeamColor(Name) {
-    let Sum = 0;
-    //multiplying spreads names apart, a plain sum gave Crypto 15m and Commodities 1h the same color
-    for (const Letter of String(Name)) Sum = (Sum * 7 + Letter.charCodeAt(0)) % 1000003;
-    return "var(" + TEAM_COLORS[Sum % TEAM_COLORS.length] + ")";
+    const Index = CurrentTeams.findIndex(Team => Team.name === Name);
+
+    //feed messages from a team that isn't on the dashboard keep the plain grey square
+    if (Index === -1) return "var(--text-muted-dark)";
+
+    return "var(" + TEAM_COLORS[Index % TEAM_COLORS.length] + ")";
 }
 
 
