@@ -453,7 +453,12 @@ function WaitForNextWindow(Result) {
         function ShowCountdown() {
             const Left = Math.max(0, Math.ceil((EndTime - Date.now()) / 1000));
             const Seconds = String(Left % 60).padStart(2, "0");
-            RunStatus.textContent = `Next ${Result.duration} window starts in ${Math.floor(Left / 60)}:${Seconds}`;
+            //the window has started but its markets aren't tradable yet, so a countdown would be misleading
+            if (Result.wait_reason === "markets_not_ready") {
+                RunStatus.textContent = "Waiting for Polymarket to open trading on the new window...";
+            } else {
+                RunStatus.textContent = `Next ${Result.duration} window starts in ${Math.floor(Left / 60)}:${Seconds}`;
+            }
 
             if (Left === 0) {
                 clearInterval(Timer);

@@ -22,8 +22,10 @@ AGENT_ORDER = [
     "Decision & Execution Agent"
 ]
 
-# crypto teams only join a window in its first seconds, never one already in progress
-START_GRACE_SECONDS = 45
+# how far into a window a crypto run may still start. Polymarket brings a new
+# window's order books online anywhere from 20 to 100 seconds after it opens
+START_GRACE_SECONDS = {"5m": 120, "15m": 300}
+RETRY_SECONDS = 10
 
 
 class RunTeamRequest(BaseModel):
@@ -431,12 +433,13 @@ def run_team(
     # Get the user's ownership record ID
     user_team_id = owned.data[0]["id"]
 
-    def waiting_result(next_window_start, seconds_until_next):
+    def waiting_result(next_window_start, seconds_until_next, wait_reason="next_window"):
         return {
             "team_id": details.team_id,
             "team_name": team_name,
             "user_team_id": user_team_id,
             "status": "waiting",
+            "wait_reason": wait_reason,
             "duration": team_duration,
             "next_window_start": next_window_start,
             "seconds_until_next": seconds_until_next,
@@ -450,7 +453,7 @@ def run_team(
         details.market_slug = None
         timing = polymarket.window_timing(team_duration)
 
-        if timing["seconds_since_start"] > START_GRACE_SECONDS:
+        if timing["seconds_since_start"] > START_GRACE_SECONDS[team_duration]:
             return waiting_result(
                 timing["next_window_start"],
                 timing["seconds_until_next"]
@@ -623,12 +626,16 @@ def run_team(
             break
 
         if not suitable_markets:
-            # the new market or its price_to_beat may not be listed yet, so retry shortly
+            # the new markets or their order books may not be online yet, so retry shortly
             if team_duration:
                 latest = polymarket.window_timing(team_duration)
 
-                if latest["seconds_since_start"] <= START_GRACE_SECONDS:
-                    return waiting_result(latest["next_window_start"], 5)
+                if latest["seconds_since_start"] <= START_GRACE_SECONDS[team_duration]:
+                    return waiting_result(
+                        latest["next_window_start"],
+                        RETRY_SECONDS,
+                        "markets_not_ready"
+                    )
 
             log_activity(
                 db,
@@ -863,8 +870,13 @@ def run_team(
             final_stance = "YES" if trade["direction"] == "UP" else "NO"
             details.market_slug = board["slugs"][trade["coin"]]
 
+            # fetched directly, the tool wrappers look the market up again on every call
+            # and the extra calls were tripping Polymarket's rate limit
             try:
-                market_snapshot = load_market_snapshot()
+                market_snapshot = {
+                    "market": polymarket_tools.market_details(details.market_slug),
+                    "order_book": polymarket.get_book(details.market_slug)
+                }
             except HTTPException:
                 market_snapshot = None
         elif agent["name"] == "Decision & Execution Agent":

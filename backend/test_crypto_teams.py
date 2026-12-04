@@ -57,8 +57,10 @@ class TestCryptoBoard(unittest.TestCase):
         }
         with (
             patch.object(
-                polymarket, "list_crypto_duration_markets",
-                return_value=markets
+                polymarket, "current_crypto_market",
+                side_effect=lambda symbol, duration: next(
+                    (m for m in markets if m["asset_symbol"] == symbol), None
+                )
             ),
             patch.object(polymarket, "get_book", return_value=book),
             patch.object(
@@ -103,8 +105,11 @@ class TestCryptoBoard(unittest.TestCase):
 
         with (
             patch.object(
-                polymarket, "list_crypto_duration_markets",
-                return_value=[self.make_market("btc"), self.make_market("eth")]
+                polymarket, "current_crypto_market",
+                side_effect=lambda symbol, duration: next(
+                    (m for m in [self.make_market("btc"), self.make_market("eth")]
+                     if m["asset_symbol"] == symbol), None
+                )
             ),
             patch.object(polymarket, "get_book", side_effect=book),
             patch.object(
@@ -170,8 +175,16 @@ class TestCryptoRun(unittest.TestCase):
             query.execute.return_value.data = tables.get(name)
             return query
 
-        market = {"slug": "eth-slug"}
-        book = {"bids": [], "offers": []}
+        market = {
+            "slug": "eth-slug",
+            "window_end": (
+                datetime.now(timezone.utc) + timedelta(seconds=200)
+            ).isoformat()
+        }
+        book = {
+            "bids": [{"price": 0.49, "qty": 100}],
+            "offers": [{"price": 0.50, "qty": 100}]
+        }
 
         def mock_tool(run, name, args):
             return json.dumps(market if name == "get_market" else book)
@@ -186,6 +199,10 @@ class TestCryptoRun(unittest.TestCase):
             ),
             patch.object(agents.polymarket_tools, "start_run"),
             patch.object(
+                agents.polymarket_tools, "market_details", return_value=market
+            ),
+            patch.object(agents.polymarket, "get_book", return_value=book),
+            patch.object(
                 agents.polymarket_tools, "run_tool", side_effect=mock_tool
             ),
             patch.object(
@@ -197,7 +214,14 @@ class TestCryptoRun(unittest.TestCase):
             patch.object(agents.polymarket, "enforce_paper_daily_cap"),
             patch.object(
                 agents.polymarket, "get_market",
-                return_value={}
+                return_value={
+                    "status": "MARKET_STATUS_OPEN",
+                    "category": "crypto",
+                    "assetPriceTerms": {
+                        "horizon": "5m",
+                        "windowEnd": market["window_end"]
+                    }
+                }
             ),
             patch.object(
                 agents, "validate_crypto_paper_order",
@@ -227,10 +251,10 @@ class TestCryptoRun(unittest.TestCase):
         }
 
     def test_waits_when_window_already_started(self):
-        result, model, _ = self.run_crypto(self.timing(120), self.board())
+        result, model, _ = self.run_crypto(self.timing(130), self.board())
 
         self.assertEqual(result["status"], "waiting")
-        self.assertEqual(result["seconds_until_next"], 180)
+        self.assertEqual(result["seconds_until_next"], 170)
         self.assertEqual(model.call_count, 0)
 
     def test_waits_briefly_when_board_is_empty(self):
@@ -239,7 +263,8 @@ class TestCryptoRun(unittest.TestCase):
         result, model, _ = self.run_crypto(self.timing(10), board)
 
         self.assertEqual(result["status"], "waiting")
-        self.assertEqual(result["seconds_until_next"], 5)
+        self.assertEqual(result["seconds_until_next"], 10)
+        self.assertEqual(result["wait_reason"], "markets_not_ready")
 
     def test_trades_the_chosen_coin(self):
         result, model, _ = self.run_crypto(self.timing(10), self.board())
@@ -247,6 +272,7 @@ class TestCryptoRun(unittest.TestCase):
         self.assertEqual(result["trade"], {"coin": "ETH", "direction": "DOWN"})
         self.assertEqual(result["final_stance"], "NO")
         self.assertEqual(result["market_slug"], "eth-slug")
+        self.assertEqual(result["execution"]["reason"], "TEST_SKIP")
         self.assertEqual(model.call_args.kwargs["max_tokens"], 2000)
         self.assertEqual(model.call_args.kwargs["reasoning_effort"], "low")
 
@@ -260,3 +286,32 @@ class TestCryptoRun(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPublicGetRetry(unittest.TestCase):
+
+    def test_retries_after_rate_limit(self):
+        limited = MagicMock(status_code=429)
+        ok = MagicMock(status_code=200)
+        ok.json.return_value = {"markets": []}
+
+        with (
+            patch.object(polymarket.httpx, "get", side_effect=[limited, ok]) as get,
+            patch.object(polymarket.time, "sleep") as sleep
+        ):
+            self.assertEqual(polymarket.public_get("/v1/markets"), {"markets": []})
+
+        self.assertEqual(get.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_gives_up_after_three_tries(self):
+        limited = MagicMock(status_code=429)
+
+        with (
+            patch.object(polymarket.httpx, "get", return_value=limited) as get,
+            patch.object(polymarket.time, "sleep")
+        ):
+            with self.assertRaises(HTTPException):
+                polymarket.public_get("/v1/markets")
+
+        self.assertEqual(get.call_count, 3)

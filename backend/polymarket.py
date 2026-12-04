@@ -41,10 +41,16 @@ def get_paper_cash():
 
 # public market data, no key needed
 def public_get(path, params=None):
-    try:
-        response = httpx.get(f"{GATEWAY_URL}{path}", params=params, timeout=15)
-    except httpx.RequestError:
-        raise HTTPException(status_code=502, detail="Couldn't reach Polymarket")
+    # a crypto run makes a burst of calls, so a rate limit gets a short wait and a retry before giving up
+    for wait in (1, 2, None):
+        try:
+            response = httpx.get(f"{GATEWAY_URL}{path}", params=params, timeout=15)
+        except httpx.RequestError:
+            raise HTTPException(status_code=502, detail="Couldn't reach Polymarket")
+
+        if response.status_code != 429 or wait is None:
+            break
+        time.sleep(wait)
 
     if response.status_code == 429:
         raise HTTPException(status_code=502, detail="Polymarket is rate limiting us, try again shortly")
@@ -310,19 +316,40 @@ def get_book(slug, depth=5):
     return {"slug": slug, "bids": book["bids"][:depth], "offers": book["offers"][:depth]}
 
 
+COIN_SLUG_PREFIXES = {"btc": "cpc-btc", "eth": "cpceth-eth", "sol": "cpcsol-sol", "xrp": "cpcxrp-xrp"}
+
+
+# up/down slugs are named after their window start, like cpc-btc-updown-5m-2026-12-04-0200z,
+# so looking them up by name is 4 small calls instead of paging through every crypto market
+def current_crypto_market(symbol, duration):
+    start = datetime.fromisoformat(window_timing(duration)["window_start"])
+    slug = f"{COIN_SLUG_PREFIXES[symbol]}-updown-{duration}-{start:%Y-%m-%d-%H%M}z"
+
+    try:
+        market = get_market(slug)
+    except HTTPException:
+        return None
+
+    if market["status"] != "MARKET_STATUS_OPEN":
+        return None
+
+    terms = market.get("assetPriceTerms") or {}
+    return {
+        "slug": slug,
+        "price_to_beat": terms.get("priceToBeat"),
+        "window_end": terms.get("windowEnd"),
+        "minimum_quantity": market.get("minimumTradeQty")
+    }
+
+
 # one pass over the coins in the current window, so the agents get verified numbers instead of fetching them
 def crypto_board(duration):
     history_seconds = 60 if duration == "5m" else 180
-    markets = {}
-    for market in list_crypto_duration_markets(duration):
-        symbol = market.get("asset_symbol")
-        if symbol in ("btc", "eth", "sol", "xrp"):
-            markets[symbol] = market
 
     coins = []
     slugs = {}
     for symbol in ("btc", "eth", "sol", "xrp"):
-        market = markets.get(symbol)
+        market = current_crypto_market(symbol, duration)
         # price_to_beat can be missing for a moment right at the window start
         if not market or not market.get("price_to_beat"):
             continue
