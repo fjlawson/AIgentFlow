@@ -148,6 +148,12 @@ function showCheckoutStatus(message, isError) {
   checkoutStatus.hidden = false;
 }
 
+function markPurchased(button) {
+  button.textContent = "✓ Purchased";
+  button.disabled = true;
+  button.classList.add("btn--owned");
+}
+
 async function startCheckout(button) {
   button.disabled = true;
 
@@ -161,6 +167,12 @@ async function startCheckout(button) {
       body: JSON.stringify({ team_id: button.dataset.team })
     });
     const data = await response.json().catch(() => ({}));
+
+    if (response.status === 409) {
+      markPurchased(button);
+      showCheckoutStatus("You already own this team.", true);
+      return;
+    }
 
     if (!response.ok) {
       throw new Error(typeof data.detail === "string" ? data.detail : "Couldn't start checkout. Please try again.");
@@ -281,6 +293,12 @@ async function LoadMarketplaceTeams() {
 
         console.log("Marketplace Teams:", Teams);
 
+        // if this fails, cards just show Buy and the backend 409 catches repeat purchases
+        const OwnedTeams = await apiRequest("/my-teams").catch(() => []);
+        const OwnedNames = new Set(OwnedTeams.map(function (Owned) {
+            return Owned.name;
+        }));
+
         TeamContainer.replaceChildren();
 
         if (Teams.length === 0) {
@@ -290,7 +308,7 @@ async function LoadMarketplaceTeams() {
         }
 
         Teams.forEach(function (Team) {
-            CreateMarketplaceTeamCard(Team);
+            CreateMarketplaceTeamCard(Team, OwnedNames.has(Team.name));
         });
 
         Status.hidden = true;
@@ -310,7 +328,7 @@ async function LoadMarketplaceTeams() {
 
 
 // Create one marketplace card
-function CreateMarketplaceTeamCard(Team) {
+function CreateMarketplaceTeamCard(Team, IsOwned) {
 
     const Container = document.getElementById(
         "marketplace-teams"
@@ -337,19 +355,23 @@ function CreateMarketplaceTeamCard(Team) {
         '[data-field="team-price"]'
     ).textContent = "$10.00";
 
-    // Keep purchasing disabled until the Stripe
-    // checkout flow accepts real catalog-team IDs
+    // owned teams can't be bought twice
     const BuyButton = Card.querySelector(
         '[data-action="purchase-team"]'
     );
 
     BuyButton.dataset.team = Team.id;
-    BuyButton.textContent = "Buy Team";
-    BuyButton.disabled = false;
 
-    BuyButton.addEventListener("click", function () {
-    startCheckout(BuyButton);
-    });
+    if (IsOwned) {
+        markPurchased(BuyButton);
+    } else {
+        BuyButton.textContent = "Buy Team";
+        BuyButton.disabled = false;
+
+        BuyButton.addEventListener("click", function () {
+        startCheckout(BuyButton);
+        });
+    }
 
     Container.appendChild(Card);
 }
@@ -566,6 +588,11 @@ if (document.getElementById("marketplace-teams")) {
     authReady.then(function (user) {
         if (user) {
             LoadMarketplaceTeams();
+
+            // the webhook can land a few seconds after Stripe redirects back
+            if (new URLSearchParams(location.search).get("checkout") === "success") {
+                setTimeout(LoadMarketplaceTeams, 5000);
+            }
         }
     });
 }
