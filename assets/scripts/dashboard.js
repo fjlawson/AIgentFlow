@@ -53,6 +53,17 @@ const PORTFOLIO_REFRESH_MS = 60000;  //portfolio snapshot saved every minute
 let CurrentMode = "paper";      //paper or live, set when the portfolio loads
 let PortfolioRefreshTimer = null;
 const MAX_DAILY_CAP = 200;     //most trades a team can be allowed per day
+const TEAM_COLORS = ["--team-1", "--team-2", "--team-3", "--team-4", "--team-5", "--team-6"];
+
+//colors go out in the order teams are listed, so the first six teams never share one
+function TeamColor(Name) {
+    const Index = CurrentTeams.findIndex(Team => Team.name === Name);
+
+    //feed messages from a team that isn't on the dashboard keep the plain grey square
+    if (Index === -1) return "var(--text-muted-dark)";
+
+    return "var(" + TEAM_COLORS[Index % TEAM_COLORS.length] + ")";
+}
 
 
 //####### Functions ########
@@ -214,6 +225,8 @@ async function LoadRecentActivity(ShowLoading = true) {
             //won or lost once the market finishes, otherwise the order status
             ResultCell.textContent =
                 Order.result || Order.status || "Unknown";
+            //result is only ever won or lost, anything still open gets the pending color
+            ResultCell.className = "result--" + (Order.result || "pending");
 
             // Add cells to row
             Row.append(
@@ -297,6 +310,7 @@ function CreateOwnedTeamCard(Team){
     // Create the teams card
     const Card = document.createElement("article");
     Card.className="card team-card"
+    Card.style.setProperty("--team-color", TeamColor(Team.name));
 
     //Team name
     const TeamName = document.createElement("h3");
@@ -388,9 +402,15 @@ function CreateOwnedTeamCard(Team){
     DecrementButton.textContent = "-";
     DecrementButton.setAttribute("aria-label", "Decrease daily trading cap");
 
-    //Display the current Cap
-    const CapValue = document.createElement("span");
+    //Display the current Cap, typeable so big changes don't need 200 clicks
+    const CapValue = document.createElement("input");
+    CapValue.type = "number";
+    CapValue.min = 0;
+    CapValue.max = MAX_DAILY_CAP;
+    CapValue.step = 1;
+    CapValue.inputMode = "numeric";
     CapValue.className = "stepper__value";
+    CapValue.setAttribute("aria-label", "Daily trading cap");
 
     //Increment button
     const IncrementButton = document.createElement("button");
@@ -641,27 +661,29 @@ function CreateOwnedTeamCard(Team){
         const CurrentCap = Number(Team.daily_trade_cap);
 
         //update both displayed values
-        CapValue.textContent = CurrentCap;
+        CapValue.value = CurrentCap;
         TradeCap.textContent = "Daily Trade Cap: " + CurrentCap + " /" + MAX_DAILY_CAP;
+
+        //Re-enable the box after a save
+        CapValue.disabled = false;
 
         //Disable buttons at the boundaries
         DecrementButton.disabled = CurrentCap <= 0;
         IncrementButton.disabled = CurrentCap >= MAX_DAILY_CAP;
     }
 
-    async function ChangeDailyCap(Amount) {
-        
-        const CurrentCap = Number(Team.daily_trade_cap);
-        const NewCap = CurrentCap + Amount;
+    async function SaveDailyCap(NewCap) {
 
-        //Validate before requesting the backend
-        if (NewCap < 0 || NewCap > MAX_DAILY_CAP){
+        //Validate before requesting the backend, and put the box back if the typed value is bad or unchanged
+        if (!Number.isInteger(NewCap) || NewCap < 0 || NewCap > MAX_DAILY_CAP || NewCap === Number(Team.daily_trade_cap)){
+            UpdateCapDisplay();
             return;
         }
 
         //prevent multiple simultaneous requests
         DecrementButton.disabled = true;
         IncrementButton.disabled = true;
+        CapValue.disabled = true;
 
         try {
 
@@ -686,6 +708,15 @@ function CreateOwnedTeamCard(Team){
             UpdateCapDisplay();
         }
     }
+
+    function ChangeDailyCap(Amount) {
+        return SaveDailyCap(Number(Team.daily_trade_cap) + Amount);
+    }
+
+    //change fires on Enter or when the box loses focus, not on every keystroke
+    CapValue.addEventListener("change", function() {
+        SaveDailyCap(Number(CapValue.value));
+    });
 
     DecrementButton.addEventListener("click", function() {
         ChangeDailyCap(-1);
@@ -1214,6 +1245,8 @@ function PopulateDashboardFeed(){
             '[data-field="summary"]'
         ).textContent = `${Message.team_name}: ${Message.message}`;
 
+        FeedItem.querySelector("[data-dot]").style.setProperty("--dot", TeamColor(Message.team_name));
+
         // Append message to dashboard
         FeedList.appendChild(FeedItem);
     });
@@ -1272,6 +1305,8 @@ function PopulateExpandedFeed(){
         FeedMessage.querySelector(
             '[data-field="text"]'
         ).textContent = Message.message;
+
+        FeedMessage.querySelector("[data-dot]").style.setProperty("--dot", TeamColor(Message.team_name));
 
         FeedMessages.appendChild(FeedMessage);
     });
