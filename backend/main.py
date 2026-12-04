@@ -59,13 +59,15 @@ def team_price_cents(team_id):
     return 0 if str(team_id) == FREE_TEAM_ID else DEMO_TEAM_PRICE_CENTS
 
 
-#allowed agent models, can change when verified what AI models we are using
+#allowed agent models (OpenRouter id: display name). The dashboard dropdown loads
+#this list from GET /models, so this is the only place to add or remove a model
 ALLOWED_AGENT_MODELS = {
-    "openai/gpt-4o",
-    "openai/gpt-4o-mini",
-    "openai/gpt-4.1-mini",
-    "google/gemini-2.5-flash-lite",
-    "anthropic/claude-haiku-4.5"
+    "anthropic/claude-sonnet-5.5": "Claude Sonnet 5.5",
+    "anthropic/claude-haiku-5.5": "Claude Haiku 5.5",
+    "openai/gpt-6.2-sol": "GPT-6.2 Sol",
+    "openai/gpt-6-luna": "GPT-6 Luna",
+    "google/gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "google/gemini-3.8-flash": "Gemini 3.8 Flash"
 }
 
 class LoginRequest(BaseModel):
@@ -529,6 +531,14 @@ def update_team_status(
         "id": updated_team["id"],
         "is_enabled": updated_team["is_enabled"]
     }
+
+
+@app.get("/models")
+def get_agent_models():
+    return [
+        {"id": model_id, "name": name}
+        for model_id, name in ALLOWED_AGENT_MODELS.items()
+    ]
 
 
 @app.get("/my-teams/{user_team_id}/agents")

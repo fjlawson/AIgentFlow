@@ -44,6 +44,7 @@ let CurrentTeams = [];          //Array for currently displayed teams
 let SelectedTeamID = null;      //create selected Team ID for populate feed teams default value
 let CurrentActivity = [];       //activity messages retrieved from supabase
 let CurrentAgents = [];         //empty array for Current agents
+let AgentModels = [];          //model choices from the backend's GET /models
 let Activity_Feed_Amount = 10;  //activity feed message amount
 const FEED_REFRESH_MS = 10000;  //activity feed refreshes every 10 seconds
 let FeedRefreshTimer= null;
@@ -810,6 +811,11 @@ async function LoadTeamAgents(TeamID) {
 
         CurrentAgents = Agents;
 
+        //the model list only changes when the backend does, so load it once
+        if (AgentModels.length === 0) {
+            AgentModels = await apiRequest("/models");
+        }
+
         PopulateRealAgentDropdown();
 
         AgentsDialog.showModal();
@@ -968,7 +974,7 @@ function DisplayRealSelectedAgent(){
     // Populate available models
     AgentModel.replaceChildren();
 
-    TestModels.forEach(function (Model) {
+    AgentModels.forEach(function (Model) {
 
         const Option = document.createElement("option");
 
@@ -981,22 +987,6 @@ function DisplayRealSelectedAgent(){
     // Select the model returned by Supabase
     AgentModel.value = SelectedAgent.model;
 }
-
-//function that updates model dropdown menu
-function PopulateModelDropdown(){
-    
-    AgentModel.replaceChildren();
-
-    TestModels.forEach(function (Model){
-        const Option = document.createElement("option");
-
-        Option.value = Model.id;
-        Option.textContent = Model.name;
-
-        AgentModel.appendChild(Option);
-    });
-}
-
 
 //close button function in live feed window
 FeedCloseButton.addEventListener("click", function() {
@@ -1326,15 +1316,6 @@ const TestAgents = [
         model: "openAI/gpt-4o"
     }
 
-];
-
-//Temporary Models for Frontend testing
-const TestModels = [
-    { id: "openai/gpt-4o-mini", name: "GPT-4o Mini" },
-    { id: "openai/gpt-4.1-mini", name: "GPT-4.1 Mini" },
-    { id: "openai/gpt-4o", name: "GPT-4o" },
-    { id: "google/gemini-2.5-flash-lite", name: "Gemini 2.5 Flash Lite" },
-    { id: "anthropic/claude-haiku-4.5", name: "Claude Haiku 4.5" }
 ];
 
 //temporary test teams
