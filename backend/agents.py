@@ -25,6 +25,8 @@ AGENT_ORDER = [
 # how far into a window a crypto run may still start. Polymarket brings a new
 # window's order books online anywhere from 20 to 100 seconds after it opens
 START_GRACE_SECONDS = {"5m": 120, "15m": 300}
+# safety net in case the market jumped while the agents were deciding
+PRICE_MOVED_LIMIT = 0.15
 RETRY_SECONDS = 10
 
 
@@ -121,7 +123,8 @@ def execute_live_decision(
     market_snapshot,
     final_stance,
     team_duration,
-    confirmed
+    confirmed,
+    creds=None
 ):
     if final_stance not in ("YES", "NO"):
         return {
@@ -171,7 +174,8 @@ def execute_live_decision(
                 duration,
                 final_stance,
                 quantity,
-                limit_price
+                limit_price,
+                creds
             )
 
             if reason:
@@ -270,7 +274,7 @@ def execute_paper_decision(
 
 def validate_crypto_paper_order(
     market_slug, team_duration, final_stance,
-    quantity, limit_price
+    quantity, limit_price, creds=None
 ):
     fresh_market = polymarket.get_market(market_slug)
 
@@ -295,7 +299,7 @@ def validate_crypto_paper_order(
     if datetime.now(timezone.utc) >= window_end:
         return "WINDOW_EXPIRED"
 
-    fresh_book = polymarket.get_book(market_slug)
+    fresh_book = polymarket.get_book(market_slug, creds=creds)
 
     levels = polymarket.book_levels(
         fresh_book,
@@ -576,6 +580,7 @@ def run_team(
         "Trading is disabled during this run."
     )
     market_snapshot = None
+    creds = polymarket.market_data_creds(user_id) if team_duration else None
 
         # Automatically select a market for categorized teams
     if (
@@ -587,7 +592,7 @@ def run_team(
         suitable_markets = []
 
         if team_duration:
-            board = polymarket.crypto_board(team_duration)
+            board = polymarket.crypto_board(team_duration, creds)
             suitable_markets = board["coins"]
             candidates = []
         else:
@@ -726,6 +731,7 @@ def run_team(
         tools = []
     final_stance = None
     trade = None
+    board_price = None
 
     current_time = datetime.now(timezone.utc).isoformat()
 
@@ -869,13 +875,15 @@ def run_team(
 
             final_stance = "YES" if trade["direction"] == "UP" else "NO"
             details.market_slug = board["slugs"][trade["coin"]]
+            chosen = next(c for c in board["coins"] if c["coin"] == trade["coin"])
+            board_price = chosen["up_price" if trade["direction"] == "UP" else "down_price"]
 
             # fetched directly, the tool wrappers look the market up again on every call
             # and the extra calls were tripping Polymarket's rate limit
             try:
                 market_snapshot = {
                     "market": polymarket_tools.market_details(details.market_slug),
-                    "order_book": polymarket.get_book(details.market_slug)
+                    "order_book": polymarket.get_book(details.market_slug, creds=creds)
                 }
             except HTTPException:
                 market_snapshot = None
@@ -959,7 +967,32 @@ def run_team(
                 "Prediction window expired during analysis"
             )
 
-    if details.paper_execution:
+    # the book from before the agents ran is stale by now, so size the order from a new one
+    if (
+        team_duration
+        and final_stance in ("YES", "NO")
+        and market_snapshot
+        and (details.paper_execution or details.live_execution)
+    ):
+        skip_reason = None
+        try:
+            book = polymarket.get_book(market_snapshot["market"]["slug"], creds=creds)
+        except HTTPException:
+            skip_reason = "MARKET_UNAVAILABLE"
+        else:
+            market_snapshot["order_book"] = book
+            levels = polymarket.book_levels(book, final_stance.lower(), buying=True)
+            if levels and board_price is not None and abs(levels[0][0] - board_price) > PRICE_MOVED_LIMIT:
+                skip_reason = "PRICE_MOVED"
+
+        if skip_reason:
+            execution = {
+                "status": "skipped",
+                "mode": "live" if details.live_execution else "paper",
+                "reason": skip_reason
+            }
+
+    if execution is None and details.paper_execution:
         latest_ownership = (
             db.table("user_teams")
             .select("id,is_enabled,daily_trade_cap")
@@ -1040,7 +1073,7 @@ def run_team(
 
             # Retrieve a fresh order book
             fresh_book = polymarket.get_book(
-                market_snapshot["market"]["slug"]
+                market_snapshot["market"]["slug"], creds=creds
             )
 
             levels = polymarket.book_levels(
@@ -1081,7 +1114,8 @@ def run_team(
                 team_duration=team_duration,
                 final_stance=final_stance,
                 quantity=quantity,
-                limit_price=limit_price
+                limit_price=limit_price,
+                creds=creds
             )
 
         if skip_reason:
@@ -1100,7 +1134,7 @@ def run_team(
                 quantity=quantity,
                 limit_price=limit_price
             )
-    elif details.live_execution:
+    elif execution is None and details.live_execution:
         execution = execute_live_decision(
             user_id=user_id,
             team_id=details.team_id,
@@ -1109,7 +1143,8 @@ def run_team(
             market_snapshot=market_snapshot,
             final_stance=final_stance,
             team_duration=team_duration,
-            confirmed=details.live_execution
+            confirmed=details.live_execution,
+            creds=creds
         )
     if execution is not None:
         if execution["status"] == "submitted":

@@ -98,7 +98,7 @@ class TestCryptoBoard(unittest.TestCase):
             "offers": [{"price": 0.50, "qty": 100}]
         }
 
-        def book(slug):
+        def book(slug, creds=None):
             if slug.startswith("btc"):
                 raise HTTPException(status_code=502, detail="not ready")
             return good_book
@@ -150,7 +150,10 @@ class TestAskModelMaxTokens(unittest.TestCase):
 
 class TestCryptoRun(unittest.TestCase):
 
-    def run_crypto(self, timing, board, decision="FINAL_TRADE: ETH DOWN"):
+    def run_crypto(
+        self, timing, board, decision="FINAL_TRADE: ETH DOWN",
+        fresh_book=None, validation="TEST_SKIP"
+    ):
         agent_rows = [
             {
                 "id": str(i), "name": name, "role": name,
@@ -186,6 +189,9 @@ class TestCryptoRun(unittest.TestCase):
             "offers": [{"price": 0.50, "qty": 100}]
         }
 
+        # the first call is the snapshot after the decision, later ones are the refresh
+        books = [book, fresh_book or book]
+
         def mock_tool(run, name, args):
             return json.dumps(market if name == "get_market" else book)
 
@@ -201,7 +207,13 @@ class TestCryptoRun(unittest.TestCase):
             patch.object(
                 agents.polymarket_tools, "market_details", return_value=market
             ),
-            patch.object(agents.polymarket, "get_book", return_value=book),
+            patch.object(
+                agents.polymarket, "get_book",
+                side_effect=lambda *args, **kwargs: books.pop(0) if len(books) > 1 else books[0]
+            ),
+            patch.object(
+                agents.polymarket, "market_data_creds", return_value=None
+            ),
             patch.object(
                 agents.polymarket_tools, "run_tool", side_effect=mock_tool
             ),
@@ -225,7 +237,7 @@ class TestCryptoRun(unittest.TestCase):
             ),
             patch.object(
                 agents, "validate_crypto_paper_order",
-                return_value="TEST_SKIP"
+                return_value=validation
             )
         ):
             db.return_value.table.side_effect = mock_table
@@ -275,6 +287,27 @@ class TestCryptoRun(unittest.TestCase):
         self.assertEqual(result["execution"]["reason"], "TEST_SKIP")
         self.assertEqual(model.call_args.kwargs["max_tokens"], 2000)
         self.assertEqual(model.call_args.kwargs["reasoning_effort"], "low")
+
+    def test_skips_when_price_moved_too_far(self):
+        # buying NO costs 1 - best bid, so a 0.34 bid means 0.66 against the board's 0.50
+        fresh = {"bids": [{"price": 0.34, "qty": 100}], "offers": [{"price": 0.36, "qty": 100}]}
+
+        result, _, paper = self.run_crypto(
+            self.timing(10), self.board(), fresh_book=fresh, validation=None
+        )
+
+        self.assertEqual(result["execution"]["reason"], "PRICE_MOVED")
+        paper.assert_not_called()
+
+    def test_sizes_the_order_from_the_refreshed_book(self):
+        fresh = {"bids": [{"price": 0.40, "qty": 100}], "offers": [{"price": 0.42, "qty": 100}]}
+
+        _, _, paper = self.run_crypto(
+            self.timing(10), self.board(), fresh_book=fresh, validation=None
+        )
+
+        # NO costs 0.60 now, the board book would have given 0.53
+        self.assertEqual(paper.call_args.kwargs["limit_price"], 0.62)
 
     def test_unclear_decision_follows_favorite(self):
         result, _, _ = self.run_crypto(
