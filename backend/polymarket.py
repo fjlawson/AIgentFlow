@@ -1025,6 +1025,19 @@ def log_settlement(db, user_id, team_id, message):
         }).execute()
 
 
+def final_yes_payout(market):
+    if market["status"] == "MARKET_STATUS_RESOLVED":
+        # outcomePrices is ["yes payout", "no payout"], 1 for the winner and 0 for the loser
+        return float(json.loads(market["outcomePrices"])[0])
+
+    # up/down windows post their final price right after closing, but the official payout can take 25 minutes
+    terms = market.get("assetPriceTerms") or {}
+    final, start = terms.get("settlementPrice"), terms.get("priceToBeat")
+    if market["status"] == "MARKET_STATUS_RESOLVING" and final and start:
+        return 1.0 if float(final["value"]) >= float(start["value"]) else 0.0
+    return None
+
+
 def settle_finished_positions(user_id):
     db = get_admin_client()
     mode = get_mode()
@@ -1049,11 +1062,9 @@ def settle_finished_positions(user_id):
             market = get_market(slug)
         except HTTPException:
             continue
-        if market["status"] != "MARKET_STATUS_RESOLVED":
+        yes_payout = final_yes_payout(market)
+        if yes_payout is None:
             continue
-
-        # outcomePrices is ["yes payout", "no payout"], 1 for the winner and 0 for the loser
-        yes_payout = float(json.loads(market["outcomePrices"])[0])
         payout = yes_payout if outcome == "yes" else 1 - yes_payout
         result = "won" if payout > 0.5 else "lost"
         quantity = sum(o["filled_quantity"] for o in orders)
