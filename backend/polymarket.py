@@ -1031,6 +1031,21 @@ def has_stake(user_id, slug, mode=None):
     return any(position_slug == slug and quantity > 0 for (position_slug, _), quantity in positions.items())
 
 
+def last_fill_price(user_id, slug, outcome):
+    rows = (
+        get_admin_client().table("polymarket_orders")
+        .select("avg_fill_price")
+        .eq("user_id", user_id)
+        .eq("market_slug", slug)
+        .eq("outcome", outcome)
+        .not_.is_("avg_fill_price", "null")
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    ).data
+    return float(rows[0]["avg_fill_price"]) if rows else 0
+
+
 def get_portfolio(user_id):
     mode = get_mode()
     owned = {}
@@ -1051,8 +1066,12 @@ def get_portfolio(user_id):
 
     positions = []
     for (slug, outcome), quantity in owned.items():
-        yes_price = current_yes_price(slug)
-        price = yes_price if outcome == "yes" else round(1 - yes_price, 4)
+        try:
+            yes_price = current_yes_price(slug)
+            price = yes_price if outcome == "yes" else round(1 - yes_price, 4)
+        except HTTPException:
+            # new crypto windows 404 for about a minute, so one missing price shouldn't fail the whole portfolio
+            price = last_fill_price(user_id, slug, outcome)
         positions.append({
             "slug": slug,
             "outcome": outcome,
@@ -1170,10 +1189,12 @@ def portfolio_history(days: int = 30, user_id=Depends(get_user_id)):
         .eq("user_id", user_id)
         .eq("mode", get_mode())
         .gte("taken_at", since)
-        .order("taken_at")
+        # supabase caps a request at 1000 rows, so take the newest ones and flip them back to oldest first
+        .order("taken_at", desc=True)
+        .limit(1000)
         .execute()
     )
-    return result.data
+    return list(reversed(result.data))
 
 
 @router.post("/orders/sync")
